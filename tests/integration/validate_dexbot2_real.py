@@ -174,14 +174,14 @@ class Probe(Node):
         self.until(lambda: self.at('holding') and not self.state['lease_active'] and
                    self.state['stop'].get('base', 'confirmed') == 'confirmed', 6., 'old lease stopped')
 
-    def send_motion(self, grant, name, positions):
+    def send_motion(self, grant, name, positions, *, source_stamp=None):
         client = self.create_client(SubmitMotion, 'execution/submit')
         assert client.wait_for_service(timeout_sec=3.)
         motion = MotionCommand(
             schema_version=2, runtime_mode='real', command_id=name, task_id='fixture',
             profile_hash=grant.profile_hash, lease_id=grant.lease_id, epoch=grant.epoch,
             mode='joint_target', resource_groups=['left_arm', 'right_arm'],
-            stamp=self.get_clock().now().to_msg(), valid_for=.8,
+            stamp=source_stamp or self.get_clock().now().to_msg(), valid_for=.8,
             joint_names=[f'{side}_joint{i}' for side in ('left', 'right') for i in range(1, 8)],
             positions=list(positions))
         future = client.call_async(SubmitMotion.Request(command=motion))
@@ -203,7 +203,9 @@ class Probe(Node):
         assert accepted.ok and denied.code == 'BUSY' and denied.lease_id == accepted.lease_id
         self.until(lambda: self.at('active', 'external', accepted.epoch), 2., 'remote lease active')
         frozen = self.positions[-1][:14]
-        assert self.send_motion(accepted, 'current lease', frozen).accepted
+        source_stamp = self.get_clock().now().to_msg()
+        receipt = self.send_motion(accepted, 'current lease', frozen, source_stamp=source_stamp)
+        assert receipt.accepted
 
         os.kill(fixture_pid, signal.SIGUSR2)
         self.until(lambda: min(frozen[i] - self.positions[-1][i] for i in (0, 7)) > .017,
@@ -213,6 +215,11 @@ class Probe(Node):
         self.until(lambda: self.at('active', 'teleop'), 6., 'hot PICO started')
         old = self.send_motion(accepted, 'old lease in flight', frozen)
         assert not old.accepted and old.code == 'INVALID_LEASE'
+        retry = self.send_motion(accepted, 'current lease', frozen, source_stamp=source_stamp)
+        assert retry == receipt
+        altered = [frozen[0] + .003, *frozen[1:]]
+        conflict = self.send_motion(accepted, 'current lease', altered, source_stamp=source_stamp)
+        assert not conflict.accepted and conflict.code == 'COMMAND_ID_PAYLOAD_MISMATCH'
         before = len(self.packets)
         self.until(lambda: len(self.packets) >= before + 5, 2., 'hot PICO neutral commands')
         assert all(max(abs(q[i] - frozen[i]) for i in (0, 7)) < 1e-6

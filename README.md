@@ -1,6 +1,6 @@
 # Dexbot-2 硬件适配
 
-Orin `.114` 使用同目录的 Bindu 分支 `xavier/dexbot2-split`。S600 `.118` 配对控制补丁为 `a12c8ec`。每台设备只启动一个命令出口，PICO 与 OCS2 在该出口内选源。
+Orin `.114` 使用 [dependencies.repos](dependencies.repos) 锁定的 Bindu 提交。S600 `.118` 配对控制补丁为 `a12c8ec`。每台设备只启动一个命令出口，PICO 与 OCS2 在该出口内选源。
 
 ### Dexbot-2 固定底盘模拟器
 
@@ -70,7 +70,7 @@ export PYTHONPATH="/usr/lib/python3.10:$teleop_site:$teleop_site/cmeel.prefix/li
 export LD_LIBRARY_PATH="$teleop_site/cmeel.prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 colcon build --base-paths \
   src/shared/bindu_interfaces src/shared/bindu_contracts \
-  src/hardware/bindu_hardware src/hardware/bindu_description \
+  src/control/bindu_execution src/hardware/bindu_hardware src/hardware/bindu_description \
   src/capabilities/bindu_teleoperation src/capabilities/bindu_kinematics \
   src/integration/bindu_runtime ../dexbot2_hardware
 source install/local_setup.bash
@@ -221,3 +221,13 @@ ros2 run bindu_navigation airy_scan_bridge --config "$cfg/navigation_wheel_gen2_
 ```
 
 只读关节反馈校验来源状态和新鲜度，把 48 路设备反馈映射为 16 路模型状态。Airy 配方需要填写实测外参和高度范围。胸口雷达随躯干活动时，需要与扫描时间对齐的动态外参。
+
+### 双机现场验收
+
+- [ ] **配对构建和装载。** 在 `.114` 上用锁定的 Bindu 源码和配对 ROS 消息完成 Humble／ARM64 构建。核对 `.118` 实际加载的关节桥与 CSP RT 均包含 `a12c8ec`，关节桥启用 `arm_observation:=true`。锁定提交可通过包含该提交的 Git 仓库或离线源码交付取得。
+- [ ] **路由与时钟。** 在 `.118` 和 `.114` 的 chrony 配置分别合入 [S600](deploy/chrony-s600.conf) 与 [Orin](deploy/chrony-orin.conf) 片段，放通到 `.118` 的 UDP 123。运动前用 `chronyc sources -v`、`chronyc tracking` 确认 `.114` 选中 `.118` 并记录偏差。时钟调整在使能前完成。
+- [ ] **DDS 与回执。** 两机用相同 `ROS_DOMAIN_ID`、`RMW_IMPLEMENTATION=rmw_fastrtps_cpp` 和各自的 `FASTRTPS_DEFAULT_PROFILES_FILE`，选择 [Orin XML](deploy/fastdds-orin.xml) 或 [S600 XML](deploy/fastdds-s600.xml)。核对有线地址和双向 DDS UDP 可达，启动前清除仅本机发现的限定。两份模板都包含本机与对端的单播地址，供同机 PICO 和跨机桥发现。高频 `RobotCommand`（深度 1）、`joint_states` 和右臂 PDO 使用 Best Effort，`shm_status` 回执与 Lease／提交／停止服务使用 Reliable。现场关联 `upstream_stamp_ns`、`upstream_sample`、`accepted`、`csp_reference` 与实测，单独记录实体停稳。
+- [ ] **先空载核验断流。** S600 本地 **200 ms** 超时或关节桥先写 `enable=0` 会结束上游会话。默认双臂仍处于 CSP 使能，并退回以每周期 `q_meas` 更新目标的重力补偿浮动。没有阻尼锁定，带载时会随外力位移。TiHu 躯干和颈部锁住断流瞬间的实测位置，手部撤销动作后回待机。现场确认是否实际传入 `--stop-on-command-loss`（协调停机），先空载确认行为与停稳，再验证重新接管以新鲜实测建锚。
+- [ ] **右臂力矩与底盘。** 逐轴核对原始 `0x6077` 的零偏、符号、比例与 PDO 有效性，标定通过后才开启顺应闭环。分别验收 Tracer 归零、CAN 失联时的 `unconfirmed` 回执与实体停车。
+
+[Fast DDS 2.6 单播配置](https://fast-dds.docs.eprosima.com/en/2.6.x/fastdds/transport/disabling_multicast.html) · [chrony 4.2 配置](https://chrony-project.org/doc/4.2/chrony.conf.html)

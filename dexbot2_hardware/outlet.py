@@ -505,26 +505,30 @@ class Dexbot2Real(Dexbot2Node):
 
     def _accept(self, msg):
         motion = decode_motion(msg)
+        receipt = self.engine.submission(motion)
+        if receipt is not None:
+            return receipt
         now = self._now()
         self.engine.check_lease(motion.lease_id, motion.epoch, now)
         if self.requested != 'external' or self.phase != 'active':
             raise Rejected('SOURCE_NOT_READY')
         if motion.resource_groups != self.engine.groups:
             raise Rejected('RESOURCE_NOT_OWNED')
-        self.engine.submit(motion, now)
+        receipt = self.engine.submit(motion, now)
         self.engine.tick(now)
         if self.engine.applied is not motion:
+            self.engine.reject_submission(motion, 'DEVICE_COMMAND_REJECTED')
             raise Rejected('DEVICE_COMMAND_REJECTED')
         self.accepted_pub.publish(msg)
-        return now
+        return receipt
 
     def _submit_service(self, request, reply):
         try:
-            reply.switch_stamp = stamp(self._accept(request.command))
+            reply.revision, switched = self._accept(request.command)
+            reply.switch_stamp = stamp(switched)
             reply.accepted, reply.code = True, 'OK'
         except (ValueError, RuntimeError) as exc:
-            reply.accepted, reply.code = False, str(exc)
-        reply.revision = self.engine.revision
+            reply.accepted, reply.code, reply.revision = False, str(exc), self.engine.revision
         return reply
 
     def _stream(self, msg):

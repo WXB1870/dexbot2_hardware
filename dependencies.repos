@@ -1,0 +1,9 @@
+{
+  "repositories": {
+    "bindu": {
+      "type": "git",
+      "url": "https://github.com/WXB1870/bindu.git",
+      "version": "fa52da6111357e3b5a2df4af218a7185181beb26"
+    }
+  }
+}
