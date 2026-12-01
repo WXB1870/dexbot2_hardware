@@ -347,7 +347,7 @@ class Dexbot2Mpc:
                 if execution.engine is None:
                     self.mark_applied_reference(ref_stamp, now)
                 else:
-                    self.submitted_reference = execution.engine.active, ref_stamp
+                    self.submitted_reference = execution.engine.stream_state.active, ref_stamp
 
         if feedback.stamp > max(execution.started_at, self.last_requested):
             tolerance = execution.profile.feedback_tolerances['joint_position']

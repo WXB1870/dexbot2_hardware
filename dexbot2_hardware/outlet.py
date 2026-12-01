@@ -116,12 +116,13 @@ class Dexbot2Execution:
             self.publish(reference)
         else:
             engine = self.engine
-            names = tuple(n for g in engine.groups if g != 'base' for n in self.profile.groups[g])
+            groups = engine.stream_state.groups
+            names = tuple(n for g in groups if g != 'base' for n in self.profile.groups[g])
             motion = Motion(f'{engine.epoch}:{observed}', engine.lease_id, engine.epoch, engine.profile.digest,
                             engine.owner, '', 'joint_target' if base_velocity is None else 'whole_body_target',
                             '', observed, valid_until - observed, names, tuple(reference[n] for n in names),
                             velocity=(0., 0.) if base_velocity is None else base_velocity,
-                            schema_version=2, resource_groups=engine.groups, runtime_mode='real')
+                            schema_version=2, resource_groups=groups, runtime_mode='real')
             engine.submit(motion, now)
         self.reference = reference
         self.last_observed = observed
@@ -557,7 +558,7 @@ class Dexbot2Real(Dexbot2Node):
         self.engine.check_lease(motion.lease_id, motion.epoch, now)
         if self.requested != 'external' or self.phase != 'active':
             raise Rejected('SOURCE_NOT_READY')
-        if motion.resource_groups != self.engine.groups:
+        if motion.resource_groups != self.engine.stream_state.groups:
             raise Rejected('RESOURCE_NOT_OWNED')
         sample = self.observer.latest(time.monotonic())
         try:
@@ -634,12 +635,14 @@ class Dexbot2Real(Dexbot2Node):
 
     def read_feedback(self, now, dt):
         sample = self.observer.latest(time.monotonic())
+        state = self.engine.stream_state
         if sample is None or not sample.positions:
-            if self.engine.active is not None:
+            if state.active is not None:
                 raise ValueError('DEXBOT2_RT_OBSERVATION_LOST')
             return self.last_feedback
-        base = self.base.latest(now) if self.base and 'base' in self.engine.groups else None
-        if self.engine.active is not None and 'base' in self.engine.groups and base is None:
+        mobile = 'base' in state.groups
+        base = self.base.latest(now) if self.base and mobile else None
+        if state.active is not None and mobile and base is None:
             raise ValueError('DEXBOT2_TRACER_FEEDBACK_LOST')
         self.last_feedback = Feedback(sample.measured_at, sample.positions, base.pose[0] if base else 0.,
                                       base.pose[2] if base else 0., base.velocity if base else (0., 0.),
@@ -667,7 +670,7 @@ class Dexbot2Real(Dexbot2Node):
             return False
         mark = self._publish_target(target)
         if velocity != (0., 0.):
-            motion = self.engine.active
+            motion = self.engine.stream_state.active
             deadline = min(motion.stamp + motion.valid_for, now + self.rt_ack_timeout)
             self.pending_base = mark, velocity, deadline
 
@@ -736,7 +739,7 @@ class Dexbot2Real(Dexbot2Node):
         self.get_logger().warn(reason)
 
     def _ready(self, now, feedback):
-        mobile = 'base' in self.engine.groups
+        mobile = 'base' in self.engine.stream_state.groups
         if self.requested == 'external':
             if not mobile:
                 return True
@@ -804,7 +807,7 @@ class Dexbot2Real(Dexbot2Node):
             self.reason = {'idle': 'RT_RELEASE_CONFIRMED', 'fault': 'RT_RELEASE_ENDED_IN_FAULT',
                            'holding': 'RT_CSP_HOLD_OBSERVED'}.get(self.phase, self.reason)
         if (self.engine.lease_id and self.requested in ('mpc', 'mpc_fixed', 'teleop')
-                and now < self.engine.expires):
+                and now < self.engine.stream_state.expires):
             if self.phase == 'holding' and monotonic_now >= self.ready_deadline:
                 self.real_session.requested_release = True
                 self.engine.halt(now, 'DEXBOT2_SOURCE_READY_TIMEOUT')
@@ -829,7 +832,7 @@ class Dexbot2Real(Dexbot2Node):
         self.engine.tick(now)
         if self.mpc is not None and self.mpc.submitted_reference is not None:
             motion, reference_stamp = self.mpc.submitted_reference
-            if motion is self.engine.applied:
+            if motion is self.engine.stream_state.applied:
                 self.mpc.mark_applied_reference(reference_stamp, now)
                 self.mpc.submitted_reference = None
         self._advance_base(feedback, now)

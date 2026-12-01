@@ -330,7 +330,8 @@ class Dexbot2ExecutionTests(unittest.TestCase):
 
     def test_source_readiness_timeout_revokes_and_requests_rt_release(self):
         session = SimpleNamespace(phase='holding', step=Mock(), requested_release=False)
-        engine = SimpleNamespace(lease_id='source', expires=12., halt=Mock(), renew=Mock())
+        engine = SimpleNamespace(lease_id='source', stream_state=SimpleNamespace(expires=12.),
+                                 halt=Mock(), renew=Mock())
         rig = SimpleNamespace(nominal_base=False, base=None, real_session=session, engine=engine,
                               phase='holding', reason='', requested='mpc', ready_deadline=100.)
         Dexbot2Real._advance(rig, None, 11., 100.)
