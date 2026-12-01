@@ -1,6 +1,6 @@
 """S600 position mapping, feedback and real-time session."""
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 class SoemFeedbackGate:
@@ -166,6 +166,7 @@ class Dexbot2RtFeedback:
     measured: dict | None
     positions: dict | None
     reference: dict | None
+    velocities: dict = field(default_factory=dict)
 
     def acknowledges(self, stamp_ns):
         return 0 < stamp_ns <= self.accepted_stamp_ns
@@ -214,7 +215,7 @@ class Dexbot2RtObserver:
         if status.write_enable == 1 and status.accepted:
             if status.accepted == status.upstream_sample:
                 accepted_stamp_ns = upstream_stamp_ns
-            elif previous is not None and status.accepted >= previous.status.accepted:
+            elif previous is not None and previous.status.write_enable and status.accepted >= previous.status.accepted:
                 # The bridge can report a newer write alongside this RT cycle.
                 # A previously observed sequence supplies a lower bound on the applied stamp.
                 accepted_stamp_ns = previous.accepted_stamp_ns
@@ -246,10 +247,13 @@ class Dexbot2RtObserver:
                     raise ValueError('DEXBOT2_RT_CSP_GAIN_INVALID')
         right_hand = (tuple(int(fields['hand_r_' + key]) for key in ('action', 'phase', 'result'))
                       if 'hand_r_action' in fields else None)
+        dt = (rt_ns - previous.rt_ns) * 1e-9 if previous is not None else 0.
+        velocities = ({n: (p - previous.positions[n]) / dt for n, p in positions.items()}
+                      if 0. < dt <= self.age_limit and positions and previous.positions else {})
         self.sample = Dexbot2RtFeedback(bridge_ns * 1e-9, (bridge_ns - rt_age_ns) * 1e-9,
                                        rt_ns, identity, upstream_stamp_ns, accepted_stamp_ns,
                                        csp_mask, drive_csp_kp, status, fields['hand_pose'] == '1',
-                                       right_hand, measured, positions, reference)
+                                       right_hand, measured, positions, reference, velocities)
         self.received_at = mono
 
     def latest(self, mono):
@@ -322,7 +326,7 @@ class Dexbot2RealSession:
         self.history.clear()
 
     def prepare(self, sample, mono):
-        if (self.phase != 'idle' or sample is None or sample.positions is None or not sample.hand_pose or
+        if (self.phase not in ('idle', 'fault') or sample is None or sample.positions is None or not sample.hand_pose or
                 sample.status.state != self.DISARMED or sample.status.write_enable):
             raise ValueError('DEXBOT2_PREPARE_REQUIRES_CLEAN_DISARMED_RT')
         if sample.drive_csp_kp is None:
@@ -339,7 +343,7 @@ class Dexbot2RealSession:
         if self.phase == 'active':
             self._check_csp(self._bound_sample(sample))
             self.hold = {name: sample.reference[name] for name in self.last_target}
-            self._enter('stopping', mono)
+            self._enter('stopping', mono, mark=self._write(self.hold, self.CSP))
         else:
             self._release(sample, mono)
 
@@ -380,23 +384,16 @@ class Dexbot2RealSession:
         return stamp
 
     def _rest(self, sample, target=None):
-        if self.history and sample.rt_ns == self.history[-1][0]:
-            return False
-        tolerance = self.tolerances['joint_position']
-        if target is not None and any(max(abs(sample.positions[n]-t), abs(sample.reference[n]-t)) > tolerance
-                                      for n, t in target.items()):
-            self.history.clear()
+        if self.history and sample.rt_ns == self.history[-1]:
             return False
         names = self.names if target is None else target
-        self.history.append((sample.rt_ns, tuple(sample.positions[n] for n in names)))
-        while len(self.history) > 1 and sample.rt_ns - self.history[1][0] >= self.REST_NS:
-            self.history.popleft()
-        elapsed = sample.rt_ns - self.history[0][0]
-        if len(self.history) < 3 or elapsed < self.REST_NS:
+        if (any(abs(sample.velocities.get(n, math.inf)) > self.tolerances['joint_velocity'] for n in names)
+                or (target is not None and any(abs(sample.reference[n] - q) > self.tolerances['joint_position']
+                                               for n, q in target.items()))):
+            self.history.clear()
             return False
-        travel = self.tolerances['joint_velocity'] * elapsed * 1e-9
-        return all(max(q)-min(q) <= tolerance and abs(q[-1]-q[0]) <= travel
-                   for q in zip(*(value for _, value in self.history)))
+        self.history.append(sample.rt_ns)
+        return len(self.history) >= 3 and sample.rt_ns - self.history[0] >= self.REST_NS
 
     def _check_csp(self, sample):
         status = sample.status
@@ -431,10 +428,12 @@ class Dexbot2RealSession:
             return min(current + lead, max(current - lead, position))
         return position
 
-    def publish_target(self, target, sample):
+    def check_target(self, target, sample):
         if not target.keys() <= sample.reference.keys():
             raise ValueError('DEXBOT2_RT_WAIST_REFERENCE_LOST')
         self._check_lead(target, sample, 'DEXBOT2_RT_TARGET_LEAD')
+
+    def publish_target(self, target):
         self._send_target(target, self.CSP)
 
     def step(self, sample, mono):
@@ -444,7 +443,7 @@ class Dexbot2RealSession:
         if phase not in ('holding', 'active') and mono > self.deadline:
             raise ValueError('DEXBOT2_RT_' + phase.upper() + '_TIMEOUT')
         if phase == 'releasing':
-            if sample is not None and sample.identity == self.identity and sample.rt_ns > self.stop_rt_ns:
+            if sample is not None and (sample.identity != self.identity or sample.rt_ns > self.stop_rt_ns):
                 state = sample.status.state
                 if state == self.DISARMED and not sample.status.write_enable:
                     self.phase, self.identity = 'idle', None
@@ -496,9 +495,6 @@ class Dexbot2RealSession:
             if self.requested_release:
                 self._release(sample, mono)
                 return
-            for name in self.device.waist_names & self.hold.keys():
-                self.device.context[name] = self.hold.pop(name)
+            self.device.context.update({n: self.hold[n] for n in self.device.waist_names & self.hold.keys()})
             self.phase = 'holding'
-        stamp = self._write(self.hold, self.CSP)
-        if phase == 'stopping' and not self.mark:
-            self.mark = stamp
+        self._write(self.hold, self.CSP)

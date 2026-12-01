@@ -7,6 +7,7 @@
   <license>MIT</license>
   <buildtool_depend>ament_python</buildtool_depend>
   <exec_depend>bindu_contracts</exec_depend>
+  <exec_depend>bindu_execution</exec_depend>
   <exec_depend>bindu_hardware</exec_depend>
   <exec_depend>bindu_interfaces</exec_depend>
   <exec_depend>bindu_kinematics</exec_depend>

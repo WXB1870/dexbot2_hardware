@@ -110,16 +110,20 @@ CONDA_PREFIX=/home/mobilebot/miniconda3/envs/mujoco \
 遥操作沿用 Bindu `vr_input`，配置 `runtime_mode=real`、`side=both`。
 固定底盘 MPC 只需提供本机编译的 `ocs2_bridge` 可执行路径，可用 `right_wrist_displacement_m`
 指定基座系右腕位移，默认位移为零。配套任务使用右手末端 frame 和双臂各七轴。
-每次切入 MPC 时从当前实测腕位姿起步，并以实测关节构型求解。速度转位置沿用刚确认的 RT 保持参考，
-使负载下参考与实测有偏差时也能连续接管。
+活动 RT 会话内，PICO 和 MPC 从确认过的 RT 保持参考开始。MPC 继续用实测关节构型求解。
 双臂的 MPC 积分目标同时满足当前 RT 位置参考的 ±2° 和实测位置的 ±3°。运行中已发目标越出实测跟随范围时，执行会话仍会停止。
 
 | Orin 私有服务 | 行为 |
 |---|---|
 | `prepare` | 检查 S600 处于干净的 Disarmed 状态后建立唯一发布端点，等待现场在 S600 本地接管。进入 Waiting 后才发送实测姿态的零力首帧，等待 14 臂轴的已验证 CSP 增益和位置输出回执，再观察位置保持。 |
-| `teleop` / `mpc` | 从已确认的保持开始。换源先结束旧会话，以 RT 当前臂参考建立保持，观察到新的停稳窗口后，从实测开启新源。 |
-| `cancel` | 结束控制源，保留有反馈的 CSP 保持。 |
+| `teleop` / `mpc` | 向同一执行器申请本地源 Lease。持有者先释放或取消，等待保持确认，再申请下一源。 |
+| `cancel` | 撤销控制源 Lease，冻结 RT 参考并等待保持回执。有底盘时同时下发零速。 |
 | `release` | 若正在控制，先保持并观察停稳。随后撤掉发布端点，等待 S600 的 Disarmed 回执。下一轮仍由现场接管。 |
+
+远端关节客户端调用 `execution/lease` 获取、续期或释放 Lease，通过 `execution/submit` 或
+`execution/targets` 发送带 `lease_id` 和 `epoch` 的 schema 2 目标。移动联合目标使用
+`whole_body_target`，`resource_groups` 包含关节组和 `base`。底盘速度与关节位置共用一个来源时刻和有效期。
+`~/state.stop` 分别报告关节和底盘的保持或停车证据。另一客户端持有或仍在结束 Lease 时返回 `BUSY`。
 
 配置 `right_hand_release_rad` 后，任务可通过 `~/open_right_hand` 提交有限右手开合指令中的 open 动作。
 配置填写经现场确认的 15 路设备弧度位置，按拇、食、中、无名、小指排列，每指为末节俯仰、关节俯仰、偏航。
@@ -131,7 +135,7 @@ CONDA_PREFIX=/home/mobilebot/miniconda3/envs/mujoco \
 任务以 `outcome="reached"` 确认 RT 到位并回到待机。动作执行中切换控制源会被拒绝。
 此时调用 `cancel` 或 `release` 释放整条 S600 RT 会话，由 RT 完成设备侧退出。新会话由现场重新接管。
 
-源、反馈或驱动模式失效时撤掉发布端点。S600 按选定 RT 参数执行断流动作，故障后须重新启动 Orin 入口。
+上游会话中断后撤掉发布端点，等 RT 返回 Disarmed。重新 `prepare` 和本地接管后，用新鲜实测重建并确认保持。
 控制服务支持 ROS 命名空间，同一台 S600 的设备话题仍由一个执行出口独占。
 启动前确认设备域中只有部署约定的一个控制实例。
 软件报告的 CSP 保持、RT 释放回执和现场确认的物理停稳分别记录。
@@ -199,8 +203,7 @@ Orin 把腕部、底盘位姿和速度参考一起交给 OCS2，实际速度由�
 换回遥操作时采用该轮已确认的腰腿保持点，颈部继续保持。固定底盘估计器配置仍用于固定底盘顺应。
 
 移动配方也提供 `~/mpc_fixed`。它使用 `mpc_fixed_task` 对应的固定底盘双臂任务，腕部参考从
-`mpc/fixed_reference` 接入，坐标系为 `dipan_link`。Orin 等待上身保持和 Tracer 停车，再从实测腕姿
-开始新会话。腰颈保持，底盘命令端点关闭。固定段监测 Tracer 的新鲜静止反馈。出现运动或反馈中断时
+`mpc/fixed_reference` 接入，坐标系为 `dipan_link`。先结束移动源，等上身保持和 Tracer 停车确认后，再从冻结的 RT 保持参考启动固定源。腰颈保持，底盘命令端点关闭。固定段监测 Tracer 的新鲜静止反馈。出现运动或反馈中断时
 结束该段并释放 S600 指令流。`mpc/reference` 继续供移动 MPC 使用。
 
 松灵 Humble 源码在收到 Twist 时写一帧命令，并以当前 ROS 时间发布来自 SDK 的缓存里程计。

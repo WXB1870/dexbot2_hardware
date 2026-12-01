@@ -20,8 +20,8 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from trajectory_msgs.msg import MultiDOFJointTrajectory, MultiDOFJointTrajectoryPoint
 
-from bindu_interfaces.msg import VRInput
-from bindu_interfaces.srv import GripperControl
+from bindu_interfaces.msg import MotionCommand, VRInput
+from bindu_interfaces.srv import GripperControl, Lease, SubmitMotion
 from soem_shm_control.msg import RobotCommand
 
 
@@ -33,6 +33,7 @@ class Probe(Node):
         super().__init__('dexbot2_csp_graph_probe')
         self.state, self.packets, self.positions = {}, [], []
         self.mode_seen = []
+        self.reasons = set()
         self.first_csp = None
         self.hand_packets = []
         self.pdo = []
@@ -83,6 +84,7 @@ class Probe(Node):
 
     def on_state(self, msg):
         self.state = json.loads(msg.data)
+        self.reasons.add(self.state['reason'])
         key = self.state['phase'], self.state['requested'], self.state['epoch']
         if not self.mode_seen or self.mode_seen[-1] != key:
             self.mode_seen.append(key)
@@ -167,6 +169,81 @@ class Probe(Node):
         self.destroy_client(client)
         return future.result()
 
+    def stop_source(self):
+        self.request('cancel')
+        self.until(lambda: self.at('holding') and not self.state['lease_active'] and
+                   self.state['stop'].get('base', 'confirmed') == 'confirmed', 6., 'old lease stopped')
+
+    def send_motion(self, grant, name, positions):
+        client = self.create_client(SubmitMotion, 'execution/submit')
+        assert client.wait_for_service(timeout_sec=3.)
+        motion = MotionCommand(
+            schema_version=2, runtime_mode='real', command_id=name, task_id='fixture',
+            profile_hash=grant.profile_hash, lease_id=grant.lease_id, epoch=grant.epoch,
+            mode='joint_target', resource_groups=['left_arm', 'right_arm'],
+            stamp=self.get_clock().now().to_msg(), valid_for=.8,
+            joint_names=[f'{side}_joint{i}' for side in ('left', 'right') for i in range(1, 8)],
+            positions=list(positions))
+        future = client.call_async(SubmitMotion.Request(command=motion))
+        self.until(future.done, 2., name)
+        self.destroy_client(client)
+        return future.result()
+
+    def run_lease_handoff(self, fixture_pid):
+        self.until(lambda: len(self.positions) >= 20 and self.at('idle'), 5., 'bridge ready')
+        self.prepare_and_arm(fixture_pid)
+        clients = [self.create_client(Lease, 'execution/lease') for _ in range(2)]
+        for client in clients:
+            assert client.wait_for_service(timeout_sec=3.)
+        futures = [client.call_async(Lease.Request(operation='acquire', owner=f'client_{i}',
+                                                   resources=['left_arm', 'right_arm']))
+                   for i, client in enumerate(clients)]
+        self.until(lambda: all(f.done() for f in futures), 2., 'two lease requests settled')
+        accepted, denied = sorted((f.result() for f in futures), key=lambda reply: not reply.ok)
+        assert accepted.ok and denied.code == 'BUSY' and denied.lease_id == accepted.lease_id
+        self.until(lambda: self.at('active', 'external', accepted.epoch), 2., 'remote lease active')
+        frozen = self.positions[-1][:14]
+        assert self.send_motion(accepted, 'current lease', frozen).accepted
+
+        os.kill(fixture_pid, signal.SIGUSR2)
+        self.until(lambda: min(frozen[i] - self.positions[-1][i] for i in (0, 7)) > .017,
+                   2., 'two loaded joints have static tracking error')
+        self.stop_source()
+        self.request('teleop')
+        self.until(lambda: self.at('active', 'teleop'), 6., 'hot PICO started')
+        old = self.send_motion(accepted, 'old lease in flight', frozen)
+        assert not old.accepted and old.code == 'INVALID_LEASE'
+        before = len(self.packets)
+        self.until(lambda: len(self.packets) >= before + 5, 2., 'hot PICO neutral commands')
+        assert all(max(abs(q[i] - frozen[i]) for i in (0, 7)) < 1e-6
+                   for _, q in self.packets[before:])
+        assert self.state['rt_state'] == 3 and self.state['write_enable'] == 1
+
+        self.stop_source()
+        self.request('mpc')
+        self.until(lambda: self.at('active', 'mpc'), 15., 'hot OCS2 started')
+        before = len(self.packets)
+        self.until(lambda: len(self.packets) > before, 2., 'first OCS2 command')
+        assert max(abs(self.packets[before][1][i] - frozen[i]) for i in (0, 7)) < .008
+        deadline_start = time.monotonic()
+        os.kill(fixture_pid, signal.SIGWINCH)
+        self.until(lambda: self.at('idle') and self.state['write_enable'] == 0 and not self.state['lease_active']
+                   and self.state['rt_state'] == 1, 5., 'RT stream lost and upstream session closed')
+        assert time.monotonic() - deadline_start >= .15
+        assert self.state['stop']['joints'] == 'unconfirmed'
+        self.until(lambda: min(self.positions[-1][i] - frozen[i] for i in (0, 7)) > .02,
+                   2., 'floating arms drifted away from the old setpoint')
+        self.until(lambda: self.positions[-1][:14] == self.positions[-10][:14], 2., 'floating drift settled')
+        fresh = self.positions[-1][:14]
+        before = len(self.packets)
+        self.prepare_and_arm(fixture_pid)
+        first = next(q for mode, q in self.packets[before:] if mode == RobotCommand.ZERO_FORCE)
+        assert max(abs(a - b) for a, b in zip(first[:14], fresh)) < 1e-6
+        assert self.state['stop']['joints'] == 'confirmed'
+        self.request('release')
+        self.until(lambda: self.at('idle') and self.state['write_enable'] == 0, 4., 'fixture released')
+        print('PASS single Lease, stale command, loaded hot PICO/MPC and cold reconnect after drift', flush=True)
+
     def run_right_hand_release(self, fixture_pid):
         self.until(lambda: self.at('idle') and self.state.get('rt_state') == 1, 5., 'bridge ready')
         self.until(lambda: any(n.node_name == 'soem_shm_bridge' for n in
@@ -176,7 +253,7 @@ class Probe(Node):
         self.request(source)
         if self.tracer:
             self.reference = self.measured_reference()
-        self.until(lambda: self.at('active', source, 1), 10., 'source owns exit')
+        self.until(lambda: self.at('active', source), 10., 'source owns exit')
         assert not self.open_right_hand().accepted
         if self.tracer:
             self.until(lambda: any((v < -.001 and w > .001) if self.nominal_base else
@@ -204,7 +281,7 @@ class Probe(Node):
         assert latched and all(q == [.1, .13, -.02] * 5 for q in latched)
 
         self.request('teleop')
-        self.until(lambda: self.at('active', 'teleop', 2), 5., 'source resumes after standby')
+        self.until(lambda: self.at('active', 'teleop'), 5., 'source resumes after standby')
         assert self.hand_packets[-1] == ([0, 1], [.1, .13, -.02] * 5)
         self.request('cancel')
         self.until(lambda: self.at('holding') and self.state['requested'] is None, 4., 'hold before next action')
@@ -230,19 +307,20 @@ class Probe(Node):
         self.prepare_and_arm(fixture_pid)
         self.request('mpc')
         self.reference = self.measured_reference()
-        self.until(lambda: self.at('active', 'mpc', 1), 10., 'mobile MPC running')
+        self.until(lambda: self.at('active', 'mpc'), 10., 'mobile MPC running')
         self.fixed_reference_pub = self.create_publisher(MultiDOFJointTrajectory, 'mpc/fixed_reference', 1)
+        self.stop_source()
         self.request('mpc_fixed')
-        self.until(lambda: self.at('holding', 'mpc_fixed', 1), 4., 'fixed source awaiting its own reference')
+        self.until(lambda: self.at('holding', 'mpc_fixed'), 4., 'fixed source awaiting its own reference')
         before = len(self.positions)
         self.until(lambda: len(self.positions) > before + 25, 3., 'old mobile stream cannot start fixed MPC')
-        assert self.at('holding', 'mpc_fixed', 1) and not self.count_publishers('/cmd_vel')
+        assert self.at('holding', 'mpc_fixed') and not self.count_publishers('/cmd_vel')
         _, pose = self.measured_wrist()
         start = pose.translation.copy()
         body = self.positions[-1][14:18]
         base = tuple(self.base_pose)
         self.fixed_reference = self.measured_reference(fixed=True)
-        self.until(lambda: self.at('active', 'mpc_fixed', 2) and self.state.get('mpc_applied_reference'),
+        self.until(lambda: self.at('active', 'mpc_fixed') and self.state.get('mpc_applied_reference'),
                    10., 'fixed MPC applied a fresh wrist reference')
         def wrist_displacement():
             return float(self.measured_wrist()[1].translation[1] - start[1])
@@ -251,7 +329,7 @@ class Probe(Node):
         assert self.positions[-1][14:18] == body and tuple(self.base_pose) == base
         assert not self.count_publishers('/cmd_vel') and self.count_publishers(self.topic) == 1
         self.can_feedback = False
-        self.until(lambda: self.at('fault') and self.state['reason'] == 'DEXBOT2_FIXED_BASE_FEEDBACK_LOST' and
+        self.until(lambda: self.at('idle') and 'DEXBOT2_FIXED_BASE_FEEDBACK_LOST' in self.reasons and
                    not self.count_publishers(self.topic) and self.state['rt_state'] == 1,
                    5., 'loss of Tracer observation stops fixed MPC and releases RT')
         print('PASS fixed-base MPC and feedback loss', flush=True)
@@ -366,7 +444,7 @@ class Probe(Node):
         self.until(lambda: len(self.positions) >= 100, 3., 'DDS feedback established')
         self.prepare_and_arm(fixture_pid)
         self.request('teleop')
-        self.until(lambda: self.at('active', 'teleop', 1), 8., 'teleop owns exit')
+        self.until(lambda: self.at('active', 'teleop'), 8., 'teleop owns exit')
         self.engage = time.monotonic() + .25
         self.until(lambda: any(max(map(abs, q[:7])) > 1e-5 for mode, q in self.packets if mode == 2),
                    6., 'teleop changes arm targets')
@@ -376,18 +454,18 @@ class Probe(Node):
         if self.online_reference:
             stale = self.measured_reference()
             stale.header.frame_id = 'wrong_frame'
+        self.stop_source()
         self.request('mpc')
         if self.online_reference:
-            self.until(lambda: self.at('holding', 'mpc', 1), 6., 'holding before online reference')
+            self.until(lambda: self.at('holding', 'mpc'), 6., 'holding before online reference')
             self.reference_pub.publish(stale)
             before = len(self.positions)
             self.until(lambda: len(self.positions) > before+15, 2., 'old online reference ignored')
-            assert self.at('holding', 'mpc', 1) and self.state['reason'] == 'RT_CSP_HOLD_OBSERVED'
+            assert self.at('holding', 'mpc') and self.state['reason'] == 'RT_CSP_HOLD_OBSERVED'
             self.reference = self.measured_reference()
         waist_before = self.positions[-1][14:16]
-        self.until(lambda: self.at('active', 'mpc', 2), 35., 'MPC owns exit')
-        assert ('stopping', 'mpc', 1) in self.mode_seen
-        assert ('holding', 'mpc', 1) in self.mode_seen
+        self.until(lambda: self.at('active', 'mpc'), 35., 'MPC owns exit')
+        assert any(phase == 'stopping' and mode is None for phase, mode, _ in self.mode_seen)
         previous = self.positions[-1][7:14]
         self.until(lambda: max(abs(a-b) for a,b in zip(previous, self.positions[-1][7:14])) > .0001,
                    5., 'MPC changes measured right arm')
@@ -405,8 +483,9 @@ class Probe(Node):
             self.until(lambda: any(offset.y > .0001 for offset in self.offsets), 5., 'bounded load correction')
             assert max(math.hypot(v.x, v.y, v.z) for v in self.offsets) <= .002000001
 
+        self.stop_source()
         self.request('teleop')
-        self.until(lambda: self.at('active', 'teleop', 3), 8., 'teleop regained exit')
+        self.until(lambda: self.at('active', 'teleop'), 8., 'teleop regained exit')
         self.reference = None
         if self.waist:
             hold = self.positions[-1][14:16]
@@ -418,7 +497,6 @@ class Probe(Node):
             assert self.state['base_phase'] == 'stopped'
             assert self.base_commands[-1][1:] == (0., 0.)
             assert not self.count_publishers('/cmd_vel')
-        assert ('stopping', 'teleop', 2) in self.mode_seen
         self.request('cancel')
         self.until(lambda: self.at('holding') and self.state.get('requested') is None, 6., 'cancel holds CSP')
         assert self.state.get('rt_state') == 3 and self.count_publishers(self.topic) == 1
@@ -431,7 +509,7 @@ class Probe(Node):
             self.request('mpc')
             self.reference = self.measured_reference()
             self.offsets.clear()
-            self.until(lambda: self.at('active', 'mpc', 4), 35., 'next local RT session with online reference')
+            self.until(lambda: self.at('active', 'mpc'), 35., 'next local RT session with online reference')
             self.active_mobile_sent = self.state['sent']
             if self.compliance:
                 self.until(lambda: bool(self.offsets), 2., 'new compliance session')
@@ -446,24 +524,25 @@ class Probe(Node):
                 self.reference = None
         else:
             self.request('teleop')
-            self.until(lambda: self.at('active', 'teleop', 4), 8., 'next local RT session')
+            self.until(lambda: self.at('active', 'teleop'), 8., 'next local RT session')
             self.feed = False
-        self.until(lambda: self.at('fault') and not self.count_publishers(self.topic)
-                   and self.state.get('rt_state') == 1, 5., 'source loss stops wire output')
-        if self.online_reference:
-            if self.tracer:
-                reason = 'DEXBOT2_TRACER_FEEDBACK_LOST'
-            elif self.compliance:
-                reason = 'DEXBOT2_COMPLIANCE_FEEDBACK_LOST'
-            else:
-                reason = 'DEXBOT2_MPC_REFERENCE_EXPIRED'
-            assert self.state['reason'] == reason, self.state
         if self.tracer:
-            assert not self.count_publishers('/cmd_vel')
-            self.until(lambda: self.state.get('base_phase') == 'unconfirmed', 6.,
-                       'ROS odometry alone cannot confirm Tracer stop')
+            self.until(lambda: self.at('holding') and not self.state['lease_active'] and
+                       self.state['stop']['joints'] == 'confirmed', 3.,
+                       'CAN loss revokes the lease and confirms held upper body')
+            self.until(lambda: self.state['stop']['base'] == 'unconfirmed' and not self.count_publishers('/cmd_vel'),
+                       6., 'ROS odometry alone cannot confirm Tracer stop')
+            assert self.base_commands[-1][1:] == (0., 0.)
+            assert self.state['stop']['joints'] == 'confirmed'
             self.socket.close()
-        self.request('prepare', success=False)
+        else:
+            self.until(lambda: self.at('idle') and not self.count_publishers(self.topic)
+                       and self.state.get('rt_state') == 1, 5., 'source loss stops wire output')
+            if self.online_reference:
+                reason = ('DEXBOT2_COMPLIANCE_FEEDBACK_LOST' if self.compliance else
+                          'DEXBOT2_MPC_REFERENCE_EXPIRED')
+                assert reason in self.reasons, self.state
+        assert not self.state['lease_active']
         assert all(len(q) == 48 and math.isfinite(q[14]) for _, q in self.packets)
         print('PASS', dict(command_packets=len(self.packets), feedback_samples=len(self.positions),
                            source_epochs=self.state['epoch']), flush=True)
@@ -476,6 +555,7 @@ def main():
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument('--right-hand-release', action='store_true')
     scenario.add_argument('--fixed-mpc', action='store_true')
+    scenario.add_argument('--lease-handoff', action='store_true')
     parser.add_argument('--online-reference', action='store_true')
     parser.add_argument('--compliance', action='store_true')
     parser.add_argument('--tracer', action='store_true')
@@ -483,7 +563,8 @@ def main():
     parser.add_argument('--nominal-base', action='store_true')
     args = parser.parse_args()
     name = Path(os.readlink(f'/proc/{args.fixture_pid}/exe')).name
-    if (name != 'dexbot2_csp_fixture' or os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST' or
+    expected = 'csp_handoff_fixture' if args.lease_handoff else 'dexbot2_csp_fixture'
+    if (name != expected or os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST' or
             os.environ.get('ROS_DOMAIN_ID', '0') == '0'):
         raise SystemExit('Only run this test with the no-hardware CSP fixture in an isolated ROS domain')
     rclpy.init()
@@ -491,7 +572,9 @@ def main():
                   compliance=args.compliance, tracer=args.tracer or args.waist or args.fixed_mpc,
                   waist=args.waist, nominal_base=args.nominal_base)
     try:
-        if args.right_hand_release:
+        if args.lease_handoff:
+            probe.run_lease_handoff(args.fixture_pid)
+        elif args.right_hand_release:
             probe.run_right_hand_release(args.fixture_pid)
         elif args.fixed_mpc:
             probe.run_fixed_mpc(args.fixture_pid)

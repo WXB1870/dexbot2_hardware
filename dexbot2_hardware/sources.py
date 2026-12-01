@@ -40,7 +40,7 @@ class Dexbot2Teleop:
                 continue
             session.ingest(frame, now)
             session.check(now)
-            positions = feedback.positions
+            positions = {**feedback.positions, **execution.reference}
             if session.mode == 'idle':
                 self.pending.pop(side, None)
                 if side not in self.hold:
@@ -200,7 +200,7 @@ class Dexbot2Mpc:
 
     @classmethod
     def from_measured(cls, bridge, task, robot, measured, displacement, *, reference=None, compliance=None,
-                      tracer=None, base=None, waist=False, nominal_base=False):
+                      tracer=None, base=None, waist=False, nominal_base=False, anchor_positions=None):
         import numpy as np
         import pinocchio as pin
 
@@ -225,7 +225,7 @@ class Dexbot2Mpc:
         # Fold the measured rotations of joints removed by the task into their origins.
         model = pin.buildModelFromUrdf(str(robot.urdf))
         state = model.createData()
-        pose = measured_wrist(model, state, measured)
+        pose = measured_wrist(model, state, measured if anchor_positions is None else anchor_positions)
         mode, track, speed = 'fixed-arm', 1., 1.
         if tracer is not None:
             mode, track, speed = 'diffdrive', tracer.track, tracer.wheel_cap
@@ -327,9 +327,11 @@ class Dexbot2Mpc:
                 raise ValueError('DEXBOT2_MPC_NONFINITE')
             if any(abs(speeds[name]) > 1e-8 for name in set(speeds) - self.solve_joints):
                 raise ValueError('DEXBOT2_MPC_BODY_MOVEMENT')
-            observed, deadline, ref_stamp = self.pending
+            observed, deadline, ref_stamp, lease = self.pending
             self.pending = None
-            accepted = execution.submit_mpc(execution.active_epoch, {name: speeds[name] for name in self.command_joints},
+            if lease != execution.active_epoch:
+                return
+            accepted = execution.submit_mpc(lease, {name: speeds[name] for name in self.command_joints},
                                             observed, deadline, now, monotonic_now, base_velocity=velocity)
             if accepted and ref_stamp is not None and (self.applied_reference is None or
                                                         self.applied_reference[0] != ref_stamp):
@@ -364,7 +366,8 @@ class Dexbot2Mpc:
                 values.extend((len(rows), *(value for row in rows for value in row)))
                 deadline = min(deadline, reference.expires)
             self.unsent = (' '.join(map(str, values)) + '\n').encode()
-            self.pending = feedback.stamp, deadline, reference.stamp if reference is not None else None
+            self.pending = (feedback.stamp, deadline, reference.stamp if reference is not None else None,
+                            execution.active_epoch)
             self.last_requested = feedback.stamp
             self._write_request(now)
 

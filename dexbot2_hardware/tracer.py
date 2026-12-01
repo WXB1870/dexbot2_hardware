@@ -150,15 +150,17 @@ class Dexbot2Tracer:
     def ready(self):
         return self.pub is not None and self.pub.get_subscription_count() == 1
 
-    def command(self, velocity):
+    def check_velocity(self, velocity):
         v, yaw_rate = velocity
         peak = max(abs(v - .5*self.track*yaw_rate), abs(v + .5*self.track*yaw_rate))
         if not math.isfinite(peak) or peak > self.wheel_cap + 1e-10:
             raise ValueError('DEXBOT2_TRACER_WHEEL_SPEED')
+
+    def command(self, velocity):
         if not self.ready() or self.node.count_publishers(self.command_topic) != 1:
             raise ValueError('DEXBOT2_TRACER_COMMAND_GRAPH_CHANGED')
         msg = Twist()
-        msg.linear.x, msg.angular.z = v, yaw_rate
+        msg.linear.x, msg.angular.z = velocity
         return msg
 
     def stop(self, now, mono, *, fault=False):
@@ -167,8 +169,8 @@ class Dexbot2Tracer:
                 return
             self.phase = 'stopping'
             self.stop_at, self.stop_deadline, self.rest_at = now, mono + self.stop_timeout, 0.
+        self._zero()
         if fault:
-            self._zero()
             self._drop()
 
     def _zero(self):

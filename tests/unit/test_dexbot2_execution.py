@@ -102,7 +102,7 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         # existing guard still rejects excessive physical following error.
         rt.positions[joint] = .08
         with self.assertRaisesRegex(ValueError, 'DEXBOT2_RT_TARGET_LEAD'):
-            device.publish_target(self.execution.reference, rt)
+            device.check_target(self.execution.reference, rt)
 
         speeds[joint] = -.2
         self.assertTrue(self.execution.submit_mpc(mpc, speeds, 1.52, 1.62, 1.52, 10.52))
@@ -122,12 +122,13 @@ class Dexbot2ExecutionTests(unittest.TestCase):
                 rt.positions[joint] = current - direction * math.radians(1.004)
                 target = device.limit_mpc_position(joint, current + direction * math.radians(2.), rt)
                 self.assertAlmostEqual(math.degrees(target - current), direction * 1.996)
-                device.publish_target({**arm, joint: target}, rt)
+                device.check_target({**arm, joint: target}, rt)
+                device.publish_target({**arm, joint: target})
 
         rt.positions[joint] = current - math.radians(6.)
         target = device.limit_mpc_position(joint, current, rt)
         with self.assertRaisesRegex(ValueError, 'DEXBOT2_RT_TARGET_LEAD'):
-            device.publish_target({**arm, joint: target}, rt)
+            device.check_target({**arm, joint: target}, rt)
         self.assertEqual(len(sent), 2)
 
     def test_mpc_reports_the_reference_it_solved(self):
@@ -135,7 +136,6 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         device = Dexbot2RealSession(self.robot.profile, self.device, [300.] * 14, None, None)
         rt = SimpleNamespace(reference=feedback.positions, positions=feedback.positions)
         self.execution.limit_mpc_position = lambda name, position: device.limit_mpc_position(name, position, rt)
-        self.execution.publish_mobile = lambda target, _: self.sent.append(self.device.encode(target))
         self.execution.begin('mpc', rt.reference, 1., 10.)
 
         zero = (0., 0., 0., 1.)
@@ -169,6 +169,13 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         source.reference = lambda: hold
         source.tick(self.execution, sample, 1.14, 10.14)
         self.assertEqual(source.applied_reference, (1.075, 1.14))
+        self.assertEqual(len(self.sent), 2)
+
+        sample.stamp = 1.16
+        source.tick(self.execution, sample, 1.17, 10.17)
+        self.execution.end()
+        self.execution.begin('mpc', rt.reference, 1.17, 10.17)
+        source.tick(self.execution, sample, 1.18, 10.18)
         self.assertEqual(len(self.sent), 2)
 
     def test_rt_acknowledges_previous_write_with_newer_sample_pending(self):
