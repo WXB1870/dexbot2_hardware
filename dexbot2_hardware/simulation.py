@@ -25,6 +25,11 @@ class Dexbot2Simulation(Dexbot2Node):
         self.create_subscription(JointState, '/dexbot2_sim/joint_states', self._observe, qos_profile_sensor_data)
         self.boundary_at = self.deadline = self.first_sent = 0.
         self.first_sample = 0
+        self.future = None
+
+    def _abort(self, reason):
+        self.future = None
+        super()._abort(reason)
 
     def _observe(self, msg):
         try:

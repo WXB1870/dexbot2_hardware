@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import math
 import socket
 import struct
+import time
 
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
@@ -63,6 +64,7 @@ class Dexbot2Tracer:
     """Tie a vendor Twist receiver to the source that publishes real odometry."""
 
     REST_SECONDS = .2
+    ZERO_FLUSH_SECONDS = .15
 
     def __init__(self, node, *, can_feedback_factory=TracerCanFeedback):
         self.node = node
@@ -89,6 +91,8 @@ class Dexbot2Tracer:
         self.motion = deque(maxlen=16)
         self.phase = 'idle'
         self.stop_at = self.stop_deadline = self.rest_at = 0.
+        self.feedback_tick = None
+        self.feedback_sample = None
         node.create_subscription(Odometry, self.odom_topic, self.observe, qos_profile_sensor_data)
 
     def observe(self, msg):
@@ -111,6 +115,9 @@ class Dexbot2Tracer:
         self.odometry.append(TracerOdometry(stamp, measured, speed))
 
     def latest(self, now):
+        if now == self.feedback_tick:
+            return self.feedback_sample
+        self.feedback_tick, self.feedback_sample = now, None
         motion = self.feedback.latest()
         if motion is not None and (not self.motion or motion[0] > self.motion[-1][0]):
             self.motion.append(motion)
@@ -118,8 +125,8 @@ class Dexbot2Tracer:
         odom = self.odometry[-1] if self.odometry else None
         if (odom is not None and motion is not None and 0. <= now - odom.stamp <= self.timeout and
                 0. <= now - motion[0] <= self.timeout):
-            return TracerOdometry(odom.stamp, odom.pose, motion[1], motion[0])
-        return None
+            self.feedback_sample = TracerOdometry(odom.stamp, odom.pose, motion[1], motion[0])
+        return self.feedback_sample
 
     def motion_at(self, stamp):
         odom = next((entry for entry in reversed(self.odometry) if 0. <= stamp-entry.stamp <= self.timeout), None)
@@ -163,15 +170,13 @@ class Dexbot2Tracer:
         msg.linear.x, msg.angular.z = velocity
         return msg
 
-    def stop(self, now, mono, *, fault=False):
+    def stop(self, now, mono):
         if self.phase != 'stopping':
             if self.pub is None:
                 return
             self.phase = 'stopping'
             self.stop_at, self.stop_deadline, self.rest_at = now, mono + self.stop_timeout, 0.
         self._zero()
-        if fault:
-            self._drop()
 
     def _zero(self):
         if self.pub is not None and self.node.context.ok():
@@ -179,13 +184,16 @@ class Dexbot2Tracer:
 
     def _drop(self):
         if self.pub is not None:
-            self.node.destroy_publisher(self.pub)
-            self.pub = None
+            pub, self.pub = self.pub, None
+            self.node.destroy_publisher(pub)
 
     def step_stop(self, now, mono):
         if self.phase != 'stopping':
             return
-        self._zero()
+        try:
+            self._zero()
+        except (OSError, RuntimeError) as exc:
+            self.node.get_logger().error(f'DEXBOT2_TRACER_ZERO_FAILED: {exc}', throttle_duration_sec=.5)
         sample = self.latest(now)
         if self.still(sample) and sample.can_stamp > self.stop_at:
             self.rest_at = self.rest_at or sample.can_stamp
@@ -200,6 +208,25 @@ class Dexbot2Tracer:
             self._drop()
 
     def close(self):
-        self._zero()
-        self._drop()
-        self.feedback.close()
+        try:
+            deadline = time.monotonic() + self.ZERO_FLUSH_SECONDS
+            error = None
+            while self.pub is not None and self.node.context.ok():
+                try:
+                    self._zero()
+                except (OSError, RuntimeError) as exc:
+                    error = exc
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.:
+                    break
+                time.sleep(min(self.node.robot.profile.control_period, remaining))
+            if error is not None:
+                self.node.get_logger().error(f'DEXBOT2_TRACER_ZERO_FAILED: {error}')
+        finally:
+            try:
+                if self.phase not in ('idle', 'stopped'):
+                    self.phase = 'unconfirmed'
+                    self.node.get_logger().warn('DEXBOT2_TRACER_STOP_UNCONFIRMED')
+                self._drop()
+            finally:
+                self.feedback.close()

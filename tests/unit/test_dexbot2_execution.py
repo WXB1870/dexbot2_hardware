@@ -3,12 +3,15 @@ from pathlib import Path
 import math
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
+import xml.etree.ElementTree as ET
 
 from bindu_runtime.robot_setup import RobotSetup
 
-from dexbot2_hardware.device import Dexbot2Device, Dexbot2RealSession, Dexbot2RtObserver
-from dexbot2_hardware.outlet import Dexbot2Execution
+from dexbot2_hardware.device import Dexbot2Device, Dexbot2RealSession, Dexbot2RtObserver, Dexbot2Status
+from dexbot2_hardware.outlet import Dexbot2Execution, Dexbot2Node, Dexbot2Real
 from dexbot2_hardware.sources import Dexbot2Mpc, Dexbot2MpcReference
+from dexbot2_hardware.tracer import Dexbot2Tracer
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / 'config/robot_wheel_gen2.json'
@@ -215,3 +218,122 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         self.assertTrue(self.execution.expired(10.13))
         self.assertFalse(self.execution.submit_mpc(mpc, speeds, 1.08, 1.2, 1.13, 10.13))
         self.assertEqual(len(self.sent), 1)
+
+    def test_prepare_rejects_any_out_of_range_wire_group(self):
+        session = Dexbot2RealSession(self.robot.profile, self.device, [300.] * 14, Mock(), Mock())
+        status = Dexbot2Status(1, 0, 0, 0, 0, 0, True, True)
+        measured = dict.fromkeys(self.device.mapping.channels, 0.)
+        measured['tihu_t1'] = math.radians(-140.)
+        measured['tihu_t2'] = math.radians(70.)
+        for channel, degrees, code in (
+                ('arm_r_joint_7', 125., 'FIRST_FRAME_LIMIT'),
+                ('tihu_t1', -140.01, 'FIRST_FRAME_LIMIT'),
+                ('tihu_t2', 70.01, 'FIRST_FRAME_LIMIT'),
+                ('tihu_t4', 30.01, 'FIRST_FRAME_LIMIT'),
+                ('left_thumb_pitch', 81., 'HAND_CAPTURE_LIMIT'),
+                ('right_little_yaw', 21., 'HAND_CAPTURE_LIMIT')):
+            with self.subTest(channel=channel):
+                raw = {**measured, channel: math.radians(degrees)}
+                sample = SimpleNamespace(status=status, measured=raw, positions=self.device.model_positions(raw),
+                                         hand_pose=True, drive_csp_kp=(0.,) * 14, identity=(1, 1))
+                with self.assertRaisesRegex(ValueError, code + ':' + channel):
+                    session.prepare(sample, 1.)
+                self.assertEqual(session.phase, 'idle')
+        sample.measured = measured
+        sample.positions = self.device.model_positions(measured)
+        session.prepare(sample, 1.)
+        self.assertEqual(session.phase, 'waiting_local_arm')
+
+    def test_combined_mpc_rejects_joint_limit_before_submission(self):
+        positions = dict(self.capture(1., .1).positions)
+        joint = 'left_joint1'
+        positions[joint] = self.robot.profile.limits[joint][1] - .001
+        mpc = self.execution.begin('mpc', positions, 1., 10.)
+        speeds = dict.fromkeys(self.execution.arm_names, 0.)
+        speeds[joint] = .2
+        with self.assertRaisesRegex(ValueError, 'DEXBOT2_MPC_JOINT_LIMIT:' + joint):
+            self.execution.submit_mpc(mpc, speeds, 1.02, 1.1, 1.02, 10.02, base_velocity=(.05, 0.))
+        self.assertEqual(self.sent, [])
+
+    def test_rt_age_budget_includes_time_already_spent_in_transit(self):
+        observer = Dexbot2RtObserver(self.device)
+        q = ','.join(['0'] * 48)
+        arm = ','.join(['0'] * 14)
+        report = STATUS.replace('state=3', 'state=1').replace('write_enable=1', 'write_enable=0')
+        observer.observe(f'{report} arm_observation=1 rt_session=1 writer=1 rt_ns=1000 '
+                         f'bridge_ns=1000000000 rt_age_ns=30000000 upstream_stamp_ns=0 '
+                         f'arm_csp_mask=16383 hand_pose=1 drive_csp_kp={arm} q48={q} csp_reference={arm}',
+                         1_150_000_000, 10.)
+        self.assertIsNotNone(observer.latest(10.019))
+        expired = observer.latest(10.021)
+        self.assertIsNone(expired)
+        session = Dexbot2RealSession(self.robot.profile, self.device, [300.] * 14, Mock(), Mock())
+        with self.assertRaisesRegex(ValueError, 'DEXBOT2_PREPARE_REQUIRES_CLEAN_DISARMED_RT'):
+            session.prepare(expired, 10.021)
+
+    def test_fixed_mpc_folds_frozen_waist_and_warms_model_once(self):
+        import numpy as np
+        import pinocchio as pin
+
+        measured = dict.fromkeys(self.robot.profile.limits, 0.)
+        held = {**measured, 'datui_joint': -.04, 'xiaotui_joint': .02, 'qugan_joint': .025}
+        cache = Dexbot2Mpc.warm_model(self.robot.urdf)
+        with patch.object(Dexbot2Mpc, '__init__', return_value=None) as start, patch.object(
+                Dexbot2Mpc, 'warm_model', side_effect=AssertionError('parsed twice')):
+            source = Dexbot2Mpc.from_measured('bridge', 'task', self.robot, measured, (0., 0., 0.),
+                                             anchor_positions=held, model_cache=cache)
+            try:
+                original = cache[0].getroot()
+                folded = ET.parse(start.call_args.args[0][2]).getroot()
+                for name in ('datui_joint', 'xiaotui_joint', 'qugan_joint'):
+                    before = original.find(f"joint[@name='{name}']")
+                    after = folded.find(f"joint[@name='{name}']")
+                    axis = np.fromstring(before.find('axis').get('xyz'), sep=' ')
+                    rpy = lambda joint: np.fromstring(joint.find('origin').get('rpy'), sep=' ')
+                    expected = pin.rpy.rpyToMatrix(rpy(before)) @ pin.exp3(axis * held[name] / np.linalg.norm(axis))
+                    np.testing.assert_allclose(pin.rpy.rpyToMatrix(rpy(after)), expected, atol=1e-12)
+            finally:
+                source.workdir.cleanup()
+
+    def test_shutdown_closes_the_upper_publisher_even_when_base_cleanup_fails(self):
+        node = object.__new__(Dexbot2Real)
+        node._now = lambda: 1.
+        node.engine = Mock()
+        node.base = Mock()
+        node.base.close.side_effect = OSError('Tracer close failed')
+        node._drop_publisher = Mock()
+        node.get_logger = Mock()
+        with patch.object(Dexbot2Node, 'destroy_node', return_value=True):
+            self.assertTrue(node.destroy_node())
+        node.engine.halt.assert_called_once_with(1.)
+        node._drop_publisher.assert_called_once()
+        node.base.close.assert_called_once()
+
+    def test_tracer_exit_repeats_zero_after_a_transient_send_error(self):
+        tracer = object.__new__(Dexbot2Tracer)
+        tracer.node = SimpleNamespace(context=SimpleNamespace(ok=lambda: True),
+                                      robot=self.robot, get_logger=Mock())
+        tracer.pub = Mock()
+        tracer.phase = 'active'
+        tracer.feedback = Mock()
+        tracer._drop = Mock()
+        tracer.pub.publish.side_effect = [OSError('one dropped zero'), None, None, None]
+        with patch('dexbot2_hardware.tracer.time.monotonic', side_effect=[0., .05, .1, .15]), patch(
+                'dexbot2_hardware.tracer.time.sleep'):
+            tracer.close()
+        self.assertEqual(tracer.pub.publish.call_count, 3)
+        for call in tracer.pub.publish.call_args_list:
+            self.assertEqual((call.args[0].linear.x, call.args[0].angular.z), (0., 0.))
+        self.assertEqual(tracer.phase, 'unconfirmed')
+        tracer._drop.assert_called_once()
+        tracer.feedback.close.assert_called_once()
+
+    def test_source_readiness_timeout_revokes_and_requests_rt_release(self):
+        session = SimpleNamespace(phase='holding', step=Mock(), requested_release=False)
+        engine = SimpleNamespace(lease_id='source', expires=12., halt=Mock(), renew=Mock())
+        rig = SimpleNamespace(nominal_base=False, base=None, real_session=session, engine=engine,
+                              phase='holding', reason='', requested='mpc', ready_deadline=100.)
+        Dexbot2Real._advance(rig, None, 11., 100.)
+        self.assertTrue(session.requested_release)
+        engine.halt.assert_called_once_with(11., 'DEXBOT2_SOURCE_READY_TIMEOUT')
+        engine.renew.assert_not_called()

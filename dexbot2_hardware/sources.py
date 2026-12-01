@@ -1,10 +1,12 @@
 """Dexbot-2 sources reuse Bindu VR/IK and the existing OCS2 stdio bridge."""
+from copy import deepcopy
 from dataclasses import dataclass
 import math
 import os
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 import xml.etree.ElementTree as ET
 
 from bindu_kinematics.worker import KinematicsWorker
@@ -176,6 +178,7 @@ class Dexbot2Mpc:
         self.gated_motion = gated_motion
         self.anchor = anchor
         self.first_reference = None
+        self.submitted_reference = None
         self.applied_reference = None
         self.command_joints = tuple(command_joints)
         self.solve_joints = frozenset(command_joints) | ({'xiaotui_joint'} if coupled_calf else set())
@@ -199,8 +202,16 @@ class Dexbot2Mpc:
         self.last_requested = 0.
 
     @classmethod
+    def warm_model(cls, urdf):
+        import pinocchio as pin
+
+        model = pin.buildModelFromUrdf(str(urdf))
+        return ET.parse(urdf), model, model.createData()
+
+    @classmethod
     def from_measured(cls, bridge, task, robot, measured, displacement, *, reference=None, compliance=None,
-                      tracer=None, base=None, waist=False, nominal_base=False, anchor_positions=None):
+                      tracer=None, base=None, waist=False, nominal_base=False, anchor_positions=None,
+                      model_cache=None):
         import numpy as np
         import pinocchio as pin
 
@@ -210,8 +221,10 @@ class Dexbot2Mpc:
         if waist:
             joints += tuple(robot.profile.groups['waist'])
             passive = ('xiaotui_joint',)
+        anchor_positions = measured if anchor_positions is None else anchor_positions
         context = {name: measured[name] for name in robot.context_joints if name not in joints + passive}
-        tree = ET.parse(robot.urdf)
+        template, model, state = cls.warm_model(robot.urdf) if model_cache is None else model_cache
+        tree = deepcopy(template)
         for joint in tree.getroot().findall('joint'):
             name = joint.get('name')
             if name not in context:
@@ -219,13 +232,10 @@ class Dexbot2Mpc:
             origin = joint.find('origin')
             axis = np.fromstring(joint.find('axis').get('xyz'), sep=' ')
             rotations = np.fromstring(origin.get('rpy'), sep=' ')
-            rotation = pin.rpy.rpyToMatrix(rotations) @ pin.exp3(axis * context[name] / np.linalg.norm(axis))
+            rotation = pin.rpy.rpyToMatrix(rotations) @ pin.exp3(axis * anchor_positions[name] / np.linalg.norm(axis))
             origin.set('rpy', ' '.join(map(str, pin.rpy.matrixToRpy(rotation))))
 
-        # Fold the measured rotations of joints removed by the task into their origins.
-        model = pin.buildModelFromUrdf(str(robot.urdf))
-        state = model.createData()
-        pose = measured_wrist(model, state, measured if anchor_positions is None else anchor_positions)
+        pose = measured_wrist(model, state, anchor_positions)
         mode, track, speed = 'fixed-arm', 1., 1.
         if tracer is not None:
             mode, track, speed = 'diffdrive', tracer.track, tracer.wheel_cap
@@ -244,7 +254,7 @@ class Dexbot2Mpc:
         final = pose.translation + np.asarray(displacement)
         rows = [(t, *xyz, *quaternion, *planar_anchor) for t, xyz in ((0., pose.translation), (.5, final), (3., final))]
         if gated_motion is not None:
-            posture = tuple(measured[name] for name in model.names if name in joints + passive)
+            posture = tuple(anchor_positions[name] for name in model.names if name in joints + passive)
             rows = gated_motion_rows(rows, posture, (0.,) * len(rows), 0.)
 
         directory = TemporaryDirectory(prefix='dexbot2-ocs2-')
@@ -333,9 +343,11 @@ class Dexbot2Mpc:
                 return
             accepted = execution.submit_mpc(lease, {name: speeds[name] for name in self.command_joints},
                                             observed, deadline, now, monotonic_now, base_velocity=velocity)
-            if accepted and ref_stamp is not None and (self.applied_reference is None or
-                                                        self.applied_reference[0] != ref_stamp):
-                self.applied_reference = ref_stamp, now
+            if accepted and ref_stamp is not None:
+                if execution.engine is None:
+                    self.mark_applied_reference(ref_stamp, now)
+                else:
+                    self.submitted_reference = execution.engine.active, ref_stamp
 
         if feedback.stamp > max(execution.started_at, self.last_requested):
             tolerance = execution.profile.feedback_tolerances['joint_position']
@@ -371,11 +383,20 @@ class Dexbot2Mpc:
             self.last_requested = feedback.stamp
             self._write_request(now)
 
+    def mark_applied_reference(self, stamp, now):
+        if self.applied_reference is None or self.applied_reference[0] != stamp:
+            self.applied_reference = stamp, now
+
     def close(self):
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait()
-        self.process.stdin.close()
-        self.process.stdout.close()
-        if self.workdir is not None:
-            self.workdir.cleanup()
+        process, directory = self.process, self.workdir
+        if process.poll() is None:
+            process.kill()
+        process.stdin.close()
+        process.stdout.close()
+
+        def reap():
+            process.wait()
+            if directory is not None:
+                directory.cleanup()
+
+        Thread(target=reap, daemon=True).start()

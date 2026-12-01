@@ -1,9 +1,11 @@
 """Orin command outlet shared by real and simulated device sessions."""
 from dataclasses import replace
+import errno
 import json
 import math
 import os
 import signal
+import socket
 import time
 
 from rcl_interfaces.msg import ParameterDescriptor
@@ -98,6 +100,8 @@ class Dexbot2Execution:
             speed = self.profile.speed(name)
             low, high = self.profile.limits[name]
             position = self.reference[name] + min(speed, max(-speed, velocity)) * dt
+            if base_velocity is not None and not low <= position <= high:
+                raise ValueError('DEXBOT2_MPC_JOINT_LIMIT:' + name)
             if self.limit_mpc_position is not None:
                 position = self.limit_mpc_position(name, position)
             reference[name] = min(high, max(low, position))
@@ -119,9 +123,6 @@ class Dexbot2Execution:
                             velocity=(0., 0.) if base_velocity is None else base_velocity,
                             schema_version=2, resource_groups=engine.groups, runtime_mode='real')
             engine.submit(motion, now)
-            engine.tick(now)
-            if engine.applied is not motion:
-                return False
         self.reference = reference
         self.last_observed = observed
         self.last_progress = monotonic_now
@@ -161,7 +162,7 @@ class Dexbot2Node(Node):
 
         self.command_pub = self.teleop = self.mpc = None
         self.mpc_configuration_errors = {}
-        self.requested = self.future = None
+        self.requested = None
         self.phase, self.reason = 'idle', ''
         self.frames = {}
         self.last_stamp_ns = 0
@@ -248,8 +249,8 @@ class Dexbot2Node(Node):
 
     def _drop_publisher(self):
         if self.command_pub is not None:
-            self.destroy_publisher(self.command_pub)
-            self.command_pub = None
+            pub, self.command_pub = self.command_pub, None
+            self.destroy_publisher(pub)
         self.device.invalidate()
 
     def _clear_mpc(self):
@@ -260,7 +261,7 @@ class Dexbot2Node(Node):
     def _abort(self, reason):
         self.get_logger().warn(reason)
         self.execution.end()
-        self.requested = self.future = None
+        self.requested = None
         self._drop_publisher()
         self._clear_mpc()
         self.phase, self.reason = 'idle', reason
@@ -305,7 +306,15 @@ class Dexbot2Node(Node):
 class Dexbot2Real(Dexbot2Node):
     def __init__(self, compliance_factory=None, *, tracer_factory=Dexbot2Tracer):
         super().__init__('real', limit_mpc_position=self._limit_mpc_position)
+        self.command_claim = None
+        self.pending_base = None
+        self.base_ack_stamp_ns = 0
         readonly = ParameterDescriptor(read_only=True)
+        self.ready_timeout = self.declare_parameter('source_ready_timeout_s', 10., descriptor=readonly).value
+        self.rt_ack_timeout = self.declare_parameter('rt_ack_timeout_s', .1, descriptor=readonly).value
+        if not (0. < self.ready_timeout <= 60. and 0. < self.rt_ack_timeout <= .2):
+            raise ValueError('DEXBOT2_INVALID_CONTROL_TIMEOUT')
+        self.ready_deadline = 0.
         self.enabled = self.declare_parameter('command_enabled', False, descriptor=readonly).value
         gains = self.declare_parameter('arm_kp_raw', [0], descriptor=readonly).value
         if self.enabled and (len(gains) != 14 or any(not 1 <= gain <= 300 for gain in gains)):
@@ -333,8 +342,6 @@ class Dexbot2Real(Dexbot2Node):
         if self.reference_topic:
             self.create_subscription(MultiDOFJointTrajectory, self.reference_topic,
                                      lambda msg: self._on_mpc_reference(msg, 'mpc'), 1)
-        if self.ocs2_bridge:
-            import pinocchio  # Load native dependencies before opening a command endpoint.
         self.observer = Dexbot2RtObserver(self.device)
         hand_release = self.declare_parameter('right_hand_release_rad', [], descriptor=ParameterDescriptor(
             read_only=True, dynamic_typing=True)).value
@@ -360,6 +367,8 @@ class Dexbot2Real(Dexbot2Node):
         self.mpc_configuration_errors = {mode: 'DEXBOT2_CONFIGURE_OCS2_BRIDGE_AND_TASK'
                                          for mode, task in self.mpc_tasks.items()
                                          if not bridge_available or not os.path.isfile(task)}
+        self.mpc_model = Dexbot2Mpc.warm_model(self.robot.urdf) if (
+            set(self.mpc_tasks) - self.mpc_configuration_errors.keys()) else None
         self.last_feedback = Feedback(0., {}, 0., 0., (0., 0.), simulated=False)
         self.group_feedback, self.stop_failures = True, ()
         profile = self.robot.profile
@@ -404,6 +413,12 @@ class Dexbot2Real(Dexbot2Node):
             self.observer.sample = None
             if self.command_pub is not None:
                 self._abort(str(exc))
+            return
+        sample = self.observer.sample
+        if self.real_session.phase in ('holding', 'active', 'stopping') and (
+                sample is None or not sample.status.write_enable or sample.identity != self.real_session.identity
+                or sample.status.state != self.real_session.ACTIVE or sample.positions is None):
+            self._abort('DEXBOT2_RT_CSP_LOST')
 
     def _snapshot(self, now, monotonic_now):
         sample = self.observer.latest(monotonic_now)
@@ -427,25 +442,47 @@ class Dexbot2Real(Dexbot2Node):
                         (status_sources[0].node_name, status_sources[0].node_namespace) for n in receivers) != 1):
                 endpoints = [(n.node_name, n.node_namespace) for n in status_sources + receivers]
                 raise ValueError('DEXBOT2_EXPECTED_S600_BRIDGE:' + repr(endpoints))
-            self.real_session.prepare(sample, mono)
-            self._open_publisher()
+            self._claim_command()
+            try:
+                self.real_session.prepare(sample, mono)
+                self._open_publisher()
+            except Exception:
+                self.real_session.phase = 'idle'
+                self._drop_publisher()
+                raise
             self.reason = 'WAITING_FOR_S600_LOCAL_ARM'
-        except (RuntimeError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             reply.success, reply.message = False, str(exc)
             return reply
         reply.success, reply.message = True, self.reason
         return reply
 
+    def _claim_command(self):
+        claim = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            claim.bind(f'\0bindu.dexbot2.command.{self.context.get_domain_id()}')
+        except OSError as exc:
+            claim.close()
+            if exc.errno == errno.EADDRINUSE:
+                raise ValueError('DEXBOT2_EXISTING_COMMAND_PUBLISHER') from exc
+            raise
+        self.command_claim = claim
+
     def _open_right_hand(self, request, reply):
         now, stamp = self._now(), seconds(request.stamp)
-        if ((request.operation, request.side) != ('open', 'right') or request.epoch != self.execution.epoch or
+        try:
+            self.engine.check_lease(request.lease_id, request.epoch, now)
+        except Rejected as exc:
+            reply.code = str(exc)
+            return reply
+        if ((request.operation, request.side) != ('open', 'right') or
                 not 0. < request.valid_for <= .4 or not self.hand_request_after < stamp <= now or
                 now - stamp > request.valid_for):
             reply.code = 'DEXBOT2_RIGHT_HAND_STALE_REQUEST'
             return reply
         base = self.base
         try:
-            if self.requested is not None or (base is not None and (
+            if self.requested != 'right_hand' or (base is not None and (
                     base.phase not in ('idle', 'stopped') or not base.still(base.latest(now)))):
                 raise ValueError('DEXBOT2_RIGHT_HAND_REQUIRES_IDLE_CSP_HOLD')
             self.real_session.open_right_hand(self.observer.latest(time.monotonic()))
@@ -466,7 +503,9 @@ class Dexbot2Real(Dexbot2Node):
             raise Rejected('DEXBOT2_SOURCE_REQUIRES_CSP_HOLD')
         arms = ('left_arm', 'right_arm')
         groups = arms + (('waist',) if self.waist_enabled else ()) + (('base',) if self.base else ())
-        mode = owner if owner in ('teleop', 'mpc', 'mpc_fixed') else 'external'
+        mode = owner if owner in ('teleop', 'mpc', 'mpc_fixed', 'right_hand') else 'external'
+        if mode == 'right_hand' and not self.real_session.right_hand_release:
+            raise Rejected('UNSUPPORTED_RESOURCE')
         if mode in self.mpc_configuration_errors:
             raise Rejected(self.mpc_configuration_errors[mode])
         if mode == 'mpc_fixed' and self.base is None:
@@ -483,6 +522,7 @@ class Dexbot2Real(Dexbot2Node):
         self.engine.acquire(owner, resources, 2., now)
         self.requested = mode
         self.reference_after = self.mpc_selected_at = self.hand_request_after = now
+        self.ready_deadline = time.monotonic() + self.ready_timeout
 
     def _lease(self, request, reply):
         now = self._now()
@@ -499,26 +539,35 @@ class Dexbot2Real(Dexbot2Node):
             reply.ok, reply.code = True, 'OK'
         except (ValueError, RuntimeError) as exc:
             reply.ok, reply.code = False, str(exc)
-        reply.lease_id, reply.epoch = self.engine.lease_id, self.engine.epoch
+        if not reply.ok and (reply.code == 'BUSY' or self.engine.lease_id):
+            reply.lease_id, reply.epoch = '', 0
+            if reply.code == 'BUSY':
+                self.get_logger().info(f'Lease busy, owner={self.engine.owner or "stopping"}')
+        else:
+            reply.lease_id, reply.epoch = self.engine.lease_id, self.engine.epoch
         reply.profile_hash = self.engine.profile.digest
         return reply
 
     def _accept(self, msg):
         motion = decode_motion(msg)
-        receipt = self.engine.submission(motion)
+        now = self._now()
+        receipt = self.engine.submission(motion, now)
         if receipt is not None:
             return receipt
-        now = self._now()
         self.engine.check_lease(motion.lease_id, motion.epoch, now)
         if self.requested != 'external' or self.phase != 'active':
             raise Rejected('SOURCE_NOT_READY')
         if motion.resource_groups != self.engine.groups:
             raise Rejected('RESOURCE_NOT_OWNED')
+        sample = self.observer.latest(time.monotonic())
+        try:
+            self.real_session._check_csp(self.real_session._bound_sample(sample))
+            if motion.base_velocity is not None:
+                self._require_rt_ack(sample, now)
+        except ValueError as exc:
+            self.engine.halt(now, str(exc))
+            raise Rejected(str(exc)) from exc
         receipt = self.engine.submit(motion, now)
-        self.engine.tick(now)
-        if self.engine.applied is not motion:
-            self.engine.reject_submission(motion, 'DEVICE_COMMAND_REJECTED')
-            raise Rejected('DEVICE_COMMAND_REJECTED')
         self.accepted_pub.publish(msg)
         return receipt
 
@@ -551,18 +600,28 @@ class Dexbot2Real(Dexbot2Node):
 
     def stop(self):
         now, mono = self._now(), time.monotonic()
-        if self.base is not None:
-            self.base.stop(now, mono)
+        self.pending_base = None
+        self.base_ack_stamp_ns = 0
         self.requested = self.mpc_reference = None
         self.hand_request_after = now
         self.execution.end()
-        self._clear_mpc()
+        self._stop_base(now, mono)
         try:
             self.real_session.request_stop(self.observer.latest(mono), mono,
-                                           release=self.real_session.requested_release)
-        except (ValueError, RuntimeError):
+                                           release=self.real_session.requested_release or self.real_session.hand_pending)
+        except (OSError, ValueError, RuntimeError):
             self.real_session._release(self.observer.latest(mono), mono)
+        self._clear_mpc()
         self.phase = self.real_session.phase
+
+    def _stop_base(self, now, mono):
+        if self.base is not None:
+            try:
+                self.base.stop(now, mono)
+            except Exception as exc:
+                if self.base.phase != 'stopping':
+                    self.base.phase = 'unconfirmed'
+                self.get_logger().error(f'DEXBOT2_TRACER_STOP_FAILED: {exc}')
 
     def stop_status(self):
         arm = {'holding': 'confirmed', 'idle': 'unconfirmed', 'fault': 'unconfirmed'}.get(
@@ -599,9 +658,39 @@ class Dexbot2Real(Dexbot2Node):
         self._publish_target(target)
 
     def write_combined(self, target, velocity):
-        msg = self.base.command(velocity)
-        self._publish_target(target)
-        self.base.pub.publish(msg)
+        now = self._now()
+        if velocity == (0., 0.):
+            self.base.pub.publish(self.base.command(velocity))
+            self.pending_base = None
+            self.base_ack_stamp_ns = 0
+        elif self.pending_base is not None:
+            return False
+        mark = self._publish_target(target)
+        if velocity != (0., 0.):
+            motion = self.engine.active
+            deadline = min(motion.stamp + motion.valid_for, now + self.rt_ack_timeout)
+            self.pending_base = mark, velocity, deadline
+
+    def _require_rt_ack(self, sample, now):
+        if (sample is None or sample.identity != self.real_session.identity or
+                sample.status.state != self.real_session.ACTIVE or not sample.status.write_enable or
+                not sample.accepted_stamp_ns or
+                not -1e-6 <= now - sample.accepted_stamp_ns * 1e-9 <= self.rt_ack_timeout):
+            raise ValueError('DEXBOT2_RT_ACCEPTANCE_LOST')
+
+    def _advance_base(self, sample, now):
+        if self.pending_base is None and not self.base_ack_stamp_ns:
+            return
+        self._require_rt_ack(sample, now)
+        if self.pending_base is None:
+            return
+        mark, velocity, deadline = self.pending_base
+        if now >= deadline:
+            raise ValueError('DEXBOT2_RT_ACCEPTANCE_TIMEOUT')
+        if sample.acknowledges(mark):
+            self.base.pub.publish(self.base.command(velocity))
+            self.base_ack_stamp_ns = mark
+            self.pending_base = None
 
     def _send(self, positions, arm_mode, hand_action):
         return super()._publish(positions, arm_mode=arm_mode,
@@ -609,11 +698,16 @@ class Dexbot2Real(Dexbot2Node):
                                 hand_action=hand_action)
 
     def _drop_publisher(self):
-        super()._drop_publisher()
-        self.real_session.interrupt_hand()
+        try:
+            super()._drop_publisher()
+        finally:
+            if self.command_claim is not None:
+                self.command_claim.close()
+                self.command_claim = None
+            self.real_session.interrupt_hand()
 
     def _publish_target(self, reference):
-        self.real_session.publish_target(reference)
+        return self.real_session.publish_target(reference)
 
     def _limit_mpc_position(self, name, position):
         return self.real_session.limit_mpc_position(name, position, self.observer.sample)
@@ -628,11 +722,13 @@ class Dexbot2Real(Dexbot2Node):
             self.real_session.phase = self.phase = 'fault'
             self.reason = reason
             return
-        if self.base is not None:
-            self.base.stop(now, mono, fault=True)
-        self.real_session._release(self.observer.latest(mono), mono)
+        self.pending_base = None
+        self.base_ack_stamp_ns = 0
         if self.engine.lease_id:
             self.engine.halt(now, reason)
+        else:
+            self._stop_base(now, mono)
+        self.real_session._release(self.observer.latest(mono), mono)
         self.requested = self.mpc_reference = None
         self.execution.end()
         self._clear_mpc()
@@ -685,7 +781,7 @@ class Dexbot2Real(Dexbot2Node):
             reference=reference, compliance=self.compliance if self.requested == 'mpc' else None,
             tracer=tracer, base=base,
             waist=self.waist_enabled and tracer is not None, nominal_base=self.nominal_base and tracer is not None,
-            anchor_positions=self._anchor(feedback))
+            anchor_positions=self._anchor(feedback), model_cache=self.mpc_model)
 
     def _anchor(self, feedback):
         q = {**feedback.positions, **self.device.context, **self.real_session.hold}
@@ -709,8 +805,14 @@ class Dexbot2Real(Dexbot2Node):
                            'holding': 'RT_CSP_HOLD_OBSERVED'}.get(self.phase, self.reason)
         if (self.engine.lease_id and self.requested in ('mpc', 'mpc_fixed', 'teleop')
                 and now < self.engine.expires):
+            if self.phase == 'holding' and monotonic_now >= self.ready_deadline:
+                self.real_session.requested_release = True
+                self.engine.halt(now, 'DEXBOT2_SOURCE_READY_TIMEOUT')
+                self.reason = 'DEXBOT2_SOURCE_READY_TIMEOUT'
+                return
             self.engine.renew(self.engine.lease_id, self.engine.epoch, now)
-        if self.phase == 'holding' and self.requested and self.engine.lease_id and self._ready(now, feedback):
+        if (self.phase == 'holding' and self.requested not in (None, 'right_hand')
+                and self.engine.lease_id and self._ready(now, feedback)):
             if self.requested == 'external':
                 self.phase = 'active'
             else:
@@ -725,10 +827,19 @@ class Dexbot2Real(Dexbot2Node):
                     raise ValueError('DEXBOT2_FIXED_BASE_MOVED')
             self._advance_source(feedback, now, monotonic_now)
         self.engine.tick(now)
+        if self.mpc is not None and self.mpc.submitted_reference is not None:
+            motion, reference_stamp = self.mpc.submitted_reference
+            if motion is self.engine.applied:
+                self.mpc.mark_applied_reference(reference_stamp, now)
+                self.mpc.submitted_reference = None
+        self._advance_base(feedback, now)
 
     def _device_report(self):
         report = {'base_phase': self.base.phase} if self.base is not None else {}
         report.update(lease_active=bool(self.engine.lease_id), stop=self.stop_status())
+        sample = self.observer.latest(time.monotonic())
+        report['rt_accepted_stamp_ns'] = sample.accepted_stamp_ns if sample is not None else 0
+        report['base_rt_accepted_stamp_ns'] = self.base_ack_stamp_ns
         if self.nominal_base:
             base = self.base_observation
             report['base_observation'] = (dict(pose=base.pose, velocity=base.velocity,
@@ -744,17 +855,28 @@ class Dexbot2Real(Dexbot2Node):
         return report
 
     def destroy_node(self):
-        if self.base is not None:
-            self.base.close()
+        try:
+            self.engine.halt(self._now())
+        except Exception as exc:
+            self.get_logger().error(f'DEXBOT2_LEASE_CLOSE_FAILED: {exc}')
+        try:
+            self._drop_publisher()
+        except Exception as exc:
+            self.get_logger().error(f'DEXBOT2_S600_CLOSE_FAILED: {exc}')
+        try:
+            if self.base is not None:
+                self.base.close()
+        except Exception as exc:
+            self.get_logger().error(f'DEXBOT2_TRACER_CLOSE_FAILED: {exc}')
         return super().destroy_node()
 
 
 def main(factory=Dexbot2Real):
-    previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
-        spin(factory, threaded=False, signal_handler_options=SignalHandlerOptions.NO)
+        spin(factory, threaded=False, signal_handler_options=SignalHandlerOptions.NO, graceful_signals=True)
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        signal.signal(signal.SIGINT, previous)
 
 
 if __name__ == '__main__':

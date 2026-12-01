@@ -68,6 +68,9 @@ class Probe(Node):
         self.feed = True
         self.engage = None
         self.seq = 0
+        self.motion_client = None
+        self.hand_grant = self.hand_client = None
+        self.hand_renew_after = 0.
         self.vr = self.create_publisher(VRInput, 'teleop/vr/input', 5)
         self.create_subscription(String, '/dexbot2_real/state', self.on_state,
                                  QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -116,6 +119,10 @@ class Probe(Node):
 
     def emit(self):
         now = time.monotonic()
+        if self.hand_grant is not None and now >= self.hand_renew_after:
+            grant = self.hand_grant
+            self.hand_client.call_async(Lease.Request(operation='renew', lease_id=grant.lease_id, epoch=grant.epoch))
+            self.hand_renew_after = now + .5
         if self.tracer:
             self.emit_base(now)
         if now >= self.next_reference_at:
@@ -158,25 +165,36 @@ class Probe(Node):
         assert result.success == success, (name, result.message)
         self.destroy_client(client)
 
-    def open_right_hand(self, *, epoch=None, stamp=None):
+    def open_right_hand(self, grant=None, *, epoch=None, stamp=None):
         client = self.create_client(GripperControl, '/dexbot2_real/open_right_hand')
         assert client.wait_for_service(timeout_sec=3.)
         request = GripperControl.Request(
-            operation='open', side='right', epoch=self.state['epoch'] if epoch is None else epoch,
+            operation='open', side='right', lease_id=grant.lease_id if grant else '',
+            epoch=(grant.epoch if grant else self.state['epoch']) if epoch is None else epoch,
             stamp=self.get_clock().now().to_msg() if stamp is None else stamp, valid_for=.4)
         future = client.call_async(request)
         self.until(future.done, 3., 'right hand request')
         self.destroy_client(client)
         return future.result()
 
+    def lease(self, operation, *, owner='', grant=None, resources=()):
+        client = self.create_client(Lease, 'execution/lease')
+        assert client.wait_for_service(timeout_sec=3.)
+        result = client.call_async(Lease.Request(operation=operation, owner=owner, resources=list(resources),
+                                                lease_id=grant.lease_id if grant else '', epoch=grant.epoch if grant else 0))
+        self.until(result.done, 3., 'lease ' + operation)
+        self.destroy_client(client)
+        return result.result()
+
     def stop_source(self):
         self.request('cancel')
         self.until(lambda: self.at('holding') and not self.state['lease_active'] and
                    self.state['stop'].get('base', 'confirmed') == 'confirmed', 6., 'old lease stopped')
 
-    def send_motion(self, grant, name, positions, *, source_stamp=None):
-        client = self.create_client(SubmitMotion, 'execution/submit')
-        assert client.wait_for_service(timeout_sec=3.)
+    def send_motion(self, grant, name, positions, *, source_stamp=None, velocity=None):
+        if self.motion_client is None:
+            self.motion_client = self.create_client(SubmitMotion, 'execution/submit')
+            assert self.motion_client.wait_for_service(timeout_sec=3.)
         motion = MotionCommand(
             schema_version=2, runtime_mode='real', command_id=name, task_id='fixture',
             profile_hash=grant.profile_hash, lease_id=grant.lease_id, epoch=grant.epoch,
@@ -184,9 +202,12 @@ class Probe(Node):
             stamp=source_stamp or self.get_clock().now().to_msg(), valid_for=.8,
             joint_names=[f'{side}_joint{i}' for side in ('left', 'right') for i in range(1, 8)],
             positions=list(positions))
-        future = client.call_async(SubmitMotion.Request(command=motion))
+        if velocity is not None:
+            motion.mode = 'whole_body_target'
+            motion.resource_groups = ['left_arm', 'right_arm', 'base']
+            motion.velocity.linear.x, motion.velocity.angular.z = velocity
+        future = self.motion_client.call_async(SubmitMotion.Request(command=motion))
         self.until(future.done, 2., name)
-        self.destroy_client(client)
         return future.result()
 
     def run_lease_handoff(self, fixture_pid):
@@ -200,9 +221,11 @@ class Probe(Node):
                    for i, client in enumerate(clients)]
         self.until(lambda: all(f.done() for f in futures), 2., 'two lease requests settled')
         accepted, denied = sorted((f.result() for f in futures), key=lambda reply: not reply.ok)
-        assert accepted.ok and denied.code == 'BUSY' and denied.lease_id == accepted.lease_id
+        assert accepted.ok and denied.code == 'BUSY' and (denied.lease_id, denied.epoch) == ('', 0)
         self.until(lambda: self.at('active', 'external', accepted.epoch), 2., 'remote lease active')
         frozen = self.positions[-1][:14]
+        assert self.lease('renew', grant=denied).code == 'INVALID_LEASE'
+        assert self.send_motion(denied, 'denied grant', frozen).code == 'INVALID_LEASE'
         source_stamp = self.get_clock().now().to_msg()
         receipt = self.send_motion(accepted, 'current lease', frozen, source_stamp=source_stamp)
         assert receipt.accepted
@@ -251,6 +274,65 @@ class Probe(Node):
         self.until(lambda: self.at('idle') and self.state['write_enable'] == 0, 4., 'fixture released')
         print('PASS single Lease, stale command, loaded hot PICO/MPC and cold reconnect after drift', flush=True)
 
+    def run_prepare_race(self, peer):
+        peer_state = {}
+        self.create_subscription(String, f'/{peer}/state', lambda msg: peer_state.update(json.loads(msg.data)),
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.until(lambda: self.state.get('rt_state') == peer_state.get('rt_state') == 1, 5., 'both see disarmed RT')
+        clients = [self.create_client(Trigger, f'/{name}/prepare') for name in ('dexbot2_real', peer)]
+        for client in clients:
+            assert client.wait_for_service(timeout_sec=3.)
+        results = [client.call_async(Trigger.Request()) for client in clients]
+        self.until(lambda: all(result.done() for result in results), 3., 'concurrent prepare')
+        replies = [result.result() for result in results]
+        assert sum(reply.success for reply in replies) == 1, replies
+        assert any(reply.message == 'DEXBOT2_EXISTING_COMMAND_PUBLISHER' for reply in replies), replies
+        self.until(lambda: self.count_publishers(self.topic) == 1, 3., 'one command outlet')
+        print('PASS two Orin processes and one command publisher', flush=True)
+
+    def run_whole_body_fault(self, fixture_pid):
+        self.until(lambda: len(self.positions) >= 20 and self.at('idle'), 5., 'bridge ready')
+        self.prepare_and_arm(fixture_pid)
+        for conflict in (True, False):
+            grant = self.lease('acquire', owner='external', resources=('left_arm', 'right_arm', 'base'))
+            assert grant.ok, grant.code
+            self.until(lambda: self.at('active', 'external'), 3., 'whole body lease ready')
+            target = self.positions[-1][:14]
+            source_stamp = self.get_clock().now().to_msg()
+            assert self.send_motion(grant, 'coupled', target, source_stamp=source_stamp, velocity=(.04, 0.)).accepted
+            self.until(lambda: self.base_commands and self.base_commands[-1][1] > 0.
+                       and self.state.get('base_rt_accepted_stamp_ns'), .5, 'RT ack before Tracer movement')
+            before = time.monotonic()
+            if conflict:
+                reply = self.send_motion(grant, 'coupled', target, source_stamp=source_stamp, velocity=(.05, 0.))
+                assert reply.code == 'COMMAND_ID_PAYLOAD_MISMATCH', reply
+            else:
+                os.kill(fixture_pid, signal.SIGWINCH)
+                reply = self.send_motion(grant, 'coupled-next', target, velocity=(.05, 0.))
+                assert reply.accepted, reply
+            self.until(lambda: self.base_commands[-1][1:] == (0., 0.) and
+                       not self.state['lease_active'], .4, 'paired failure zeros base and revokes')
+            assert self.base_commands[-1][0] - before < .25
+            if conflict:
+                self.until(lambda: self.at('holding') and self.state['base_phase'] == 'stopped',
+                           3., 'paired stop confirmed')
+        print('PASS paired stop on conflicting payload and missing RT ack', flush=True)
+
+    def run_shutdown(self, fixture_pid, outlet_pid, stop_signal):
+        self.prepare_and_arm(fixture_pid)
+        grant = self.lease('acquire', owner='external', resources=('left_arm', 'right_arm', 'base'))
+        assert grant.ok, grant.code
+        self.until(lambda: self.at('active', 'external'), 3., 'whole body lease ready')
+        assert self.send_motion(grant, 'coupled', self.positions[-1][:14], velocity=(.04, 0.)).accepted
+        self.until(lambda: self.base_commands and self.base_commands[-1][1] > 0., .5, 'Tracer moving')
+        first = len(self.base_commands)
+        self.can_feedback = False
+        os.kill(outlet_pid, stop_signal)
+        self.until(lambda: len(self.base_commands) >= first + 3 and not self.count_publishers(self.topic)
+                   and not self.count_publishers('/cmd_vel'), 3., 'exit sends repeated zeros and drops both outlets')
+        assert all(frame[1:] == (0., 0.) for frame in self.base_commands[first:])
+        print(f'PASS {stop_signal.name} zero window and both endpoints removed', flush=True)
+
     def run_right_hand_release(self, fixture_pid):
         self.until(lambda: self.at('idle') and self.state.get('rt_state') == 1, 5., 'bridge ready')
         self.until(lambda: any(n.node_name == 'soem_shm_bridge' for n in
@@ -270,14 +352,18 @@ class Probe(Node):
         old_stamp = self.get_clock().now().to_msg()
         self.request('cancel')
         self.until(lambda: self.at('holding') and self.state['requested'] is None, 4., 'hold before opening')
-        assert not self.open_right_hand(epoch=0).accepted
-        assert self.open_right_hand(stamp=old_stamp).code == 'DEXBOT2_RIGHT_HAND_STALE_REQUEST'
+        assert self.open_right_hand(epoch=0).code == 'INVALID_LEASE'
         if self.tracer:
             assert self.state['base_phase'] == 'stopping'
-            assert self.open_right_hand().code == 'DEXBOT2_RIGHT_HAND_REQUIRES_IDLE_CSP_HOLD'
             self.can_feedback = True
             self.until(lambda: self.state['base_phase'] == 'stopped', 3., 'Tracer stop confirmed')
-        assert self.open_right_hand().accepted
+        grant = self.lease('acquire', owner='right_hand')
+        assert grant.ok, grant.code
+        self.hand_client = self.create_client(Lease, 'execution/lease')
+        assert self.hand_client.wait_for_service(timeout_sec=3.)
+        self.hand_grant = grant
+        assert self.open_right_hand(grant, stamp=old_stamp).code == 'DEXBOT2_RIGHT_HAND_STALE_REQUEST'
+        assert self.open_right_hand(grant).accepted
         self.request('teleop', success=False)
         self.until(lambda: self.state['right_hand']['rt_ack'] == [1, 3, 1], 5., 'hand stopping, standby pending')
         assert self.state['right_hand']['outcome'] == 'sent'
@@ -287,14 +373,19 @@ class Probe(Node):
         latched = [q for action, q in self.hand_packets if action == [0, 1]]
         assert latched and all(q == [.1, .13, -.02] * 5 for q in latched)
 
+        self.hand_grant = None
+        assert self.lease('release', grant=grant).ok
+        self.until(lambda: self.at('holding') and not self.state['lease_active'], 3., 'hand lease released')
         self.request('teleop')
         self.until(lambda: self.at('active', 'teleop'), 5., 'source resumes after standby')
         assert self.hand_packets[-1] == ([0, 1], [.1, .13, -.02] * 5)
         self.request('cancel')
         self.until(lambda: self.at('holding') and self.state['requested'] is None, 4., 'hold before next action')
-        assert self.open_right_hand().accepted
+        self.hand_grant = self.lease('acquire', owner='right_hand')
+        assert self.open_right_hand(self.hand_grant).accepted
         self.until(lambda: self.state['right_hand']['rt_ack'] == [2, 2, 0], 3., 'second action in flight')
         self.request('cancel')
+        self.hand_grant = None
         self.until(lambda: self.at('idle') and self.state['reason'] == 'RT_RELEASE_CONFIRMED' and
                    not self.count_publishers(self.topic), 4., 'cancel released RT stream')
         assert self.state['right_hand']['outcome'] == 'interrupted'
@@ -347,6 +438,7 @@ class Probe(Node):
                 (epoch is None or self.state.get('epoch') == epoch))
 
     def prepare_and_arm(self, fixture_pid):
+        self.until(lambda: self.at('idle') and self.state.get('rt_state') == 1, 5., 'disarmed RT observed')
         self.request('prepare')
         self.until(lambda: self.at('waiting_local_arm') and self.count_publishers(self.topic) == 1,
                    3., 'waiting for local arm')
@@ -563,6 +655,10 @@ def main():
     scenario.add_argument('--right-hand-release', action='store_true')
     scenario.add_argument('--fixed-mpc', action='store_true')
     scenario.add_argument('--lease-handoff', action='store_true')
+    scenario.add_argument('--prepare-peer')
+    scenario.add_argument('--whole-body-fault', action='store_true')
+    scenario.add_argument('--shutdown-outlet', type=int)
+    parser.add_argument('--shutdown-signal', choices=('SIGTERM', 'SIGINT'), default='SIGTERM')
     parser.add_argument('--online-reference', action='store_true')
     parser.add_argument('--compliance', action='store_true')
     parser.add_argument('--tracer', action='store_true')
@@ -570,17 +666,30 @@ def main():
     parser.add_argument('--nominal-base', action='store_true')
     args = parser.parse_args()
     name = Path(os.readlink(f'/proc/{args.fixture_pid}/exe')).name
-    expected = 'csp_handoff_fixture' if args.lease_handoff else 'dexbot2_csp_fixture'
+    expected = 'csp_handoff_fixture' if (
+        args.lease_handoff or args.prepare_peer or args.whole_body_fault or args.shutdown_outlet
+    ) else 'dexbot2_csp_fixture'
     if (name != expected or os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST' or
             os.environ.get('ROS_DOMAIN_ID', '0') == '0'):
         raise SystemExit('Only run this test with the no-hardware CSP fixture in an isolated ROS domain')
+    if args.shutdown_outlet:
+        argv = Path(f'/proc/{args.shutdown_outlet}/cmdline').read_bytes().split(b'\0')
+        if not any(arg.endswith(b'/tracer_fixture_entry.py') for arg in argv):
+            raise SystemExit('Shutdown requires the no-hardware Tracer outlet process')
     rclpy.init()
     probe = Probe(right_arm_pdo=args.right_arm_pdo, online_reference=args.online_reference,
-                  compliance=args.compliance, tracer=args.tracer or args.waist or args.fixed_mpc,
+                  compliance=args.compliance, tracer=bool(args.tracer or args.waist or args.fixed_mpc
+                                                         or args.whole_body_fault or args.shutdown_outlet),
                   waist=args.waist, nominal_base=args.nominal_base)
     try:
         if args.lease_handoff:
             probe.run_lease_handoff(args.fixture_pid)
+        elif args.prepare_peer:
+            probe.run_prepare_race(args.prepare_peer)
+        elif args.whole_body_fault:
+            probe.run_whole_body_fault(args.fixture_pid)
+        elif args.shutdown_outlet:
+            probe.run_shutdown(args.fixture_pid, args.shutdown_outlet, getattr(signal, args.shutdown_signal))
         elif args.right_hand_release:
             probe.run_right_hand_release(args.fixture_pid)
         elif args.fixed_mpc:

@@ -1,6 +1,6 @@
 """S600 position mapping, feedback and real-time session."""
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 
 class SoemFeedbackGate:
@@ -178,7 +178,7 @@ class Dexbot2RtObserver:
     def __init__(self, device):
         self.device = device
         self.sample = None
-        self.received_at = 0.
+        self.expires_at = 0.
         self.age_limit = device.gate.max_age
         arm_channels = device.mapping.channels[:14]
         self.arm_layout = {name: (arm_channels.index(channel), scale, offset)
@@ -210,6 +210,8 @@ class Dexbot2RtObserver:
             if rt_ns < previous.rt_ns:
                 raise ValueError('DEXBOT2_RT_OBSERVATION_ORDER')
             if rt_ns == previous.rt_ns:
+                if not status.write_enable and previous.status.write_enable:
+                    self.sample = replace(previous, status=status, accepted_stamp_ns=0)
                 return
         accepted_stamp_ns = 0
         if status.write_enable == 1 and status.accepted:
@@ -223,8 +225,9 @@ class Dexbot2RtObserver:
                     accepted_stamp_ns = max(accepted_stamp_ns, previous.upstream_stamp_ns)
         measured = positions = reference = drive_csp_kp = None
         csp_mask = 0
+        total_age = rt_age_ns * 1e-9 + max(age, 0.)
         if self.device.gate.status_healthy and status.hand_reset:
-            if not 0 <= rt_age_ns * 1e-9 + max(age, 0.) <= self.age_limit:
+            if not 0 <= total_age <= self.age_limit:
                 raise ValueError('DEXBOT2_RT_OBSERVATION_STALE')
             q = tuple(map(float, fields['q48'].split(',')))
             r = tuple(map(float, fields['csp_reference'].split(',')))
@@ -254,10 +257,10 @@ class Dexbot2RtObserver:
                                        rt_ns, identity, upstream_stamp_ns, accepted_stamp_ns,
                                        csp_mask, drive_csp_kp, status, fields['hand_pose'] == '1',
                                        right_hand, measured, positions, reference, velocities)
-        self.received_at = mono
+        self.expires_at = mono + self.age_limit - total_age
 
     def latest(self, mono):
-        if self.sample is not None and 0 <= mono - self.received_at <= self.age_limit:
+        if self.sample is not None and mono <= self.expires_at:
             return self.sample
         return None
 
@@ -271,6 +274,7 @@ class Dexbot2RealSession:
     MPC_ARM_LEAD = MAX_ARM_LEAD - math.radians(1.)
     HAND_LOW = (0., 0., math.radians(-15.))
     HAND_HIGH = tuple(map(math.radians, (60., 75., 15.)))
+    ARM_LIMIT = math.radians(120.)
     HAND_DONE = 4
 
     def __init__(self, profile, device, drive_gains, send, drop, *, right_hand_release=()):
@@ -331,6 +335,7 @@ class Dexbot2RealSession:
             raise ValueError('DEXBOT2_PREPARE_REQUIRES_CLEAN_DISARMED_RT')
         if sample.drive_csp_kp is None:
             raise ValueError('DEXBOT2_RT_CSP_FEEDBACK_REQUIRED')
+        self._first_frame(sample)
         self.identity, self.requested_release, self.last_target = sample.identity, False, None
         self.hand_action = self.hand_mark = 0
         self.hand_outcome = None
@@ -357,7 +362,7 @@ class Dexbot2RealSession:
             raise ValueError('DEXBOT2_RT_OBSERVATION_LOST')
         return sample
 
-    def _capture(self, sample):
+    def _first_frame(self, sample):
         q = dict(sample.measured)
         # Capture finite-pose hand targets with the SDK's first-frame projection.
         for i, name in enumerate(self.device.mapping.hold_channels):
@@ -366,7 +371,15 @@ class Dexbot2RealSession:
             q[name] = min(self.HAND_HIGH[axis], max(self.HAND_LOW[axis], original))
             if abs(q[name] - original) > math.radians(5.) + 1e-10:
                 raise ValueError('DEXBOT2_HAND_CAPTURE_LIMIT:' + name)
-        self.device.capture(q)
+        for name, (channel, _, _) in self.device.mapping.transforms.items():
+            low, high = self.profile.limits[name]
+            if (not low <= sample.positions[name] <= high or
+                    (name in self.device.arm_names and not abs(q[channel]) <= self.ARM_LIMIT)):
+                raise ValueError('DEXBOT2_RT_FIRST_FRAME_LIMIT:' + channel)
+        return q
+
+    def _capture(self, sample):
+        self.device.capture(self._first_frame(sample))
 
     def _write(self, target, mode):
         # Startup and stop references bypass the source executor's limit check.
@@ -434,7 +447,7 @@ class Dexbot2RealSession:
         self._check_lead(target, sample, 'DEXBOT2_RT_TARGET_LEAD')
 
     def publish_target(self, target):
-        self._send_target(target, self.CSP)
+        return self._send_target(target, self.CSP)
 
     def step(self, sample, mono):
         phase = self.phase

@@ -78,7 +78,8 @@ source install/local_setup.bash
 
 S600 需要同时重建关节桥和现场所选的 CSP RT 目标。回执用现有共享内存槽和保留能力字段，
 `RobotCommand` 与共享内存布局保持兼容。控制工具本地快照与 `.118` 的躯干角度范围有差别，
-需在现场源码上应用增量补丁，保留现场限位。在控制工具仓库根目录导出：
+需在现场源码上应用增量补丁，保留现场限位。Orin 首帧预检使用现场确认的 T1 −140° 至 +1°、
+T2 −60° 至 +70°、T3/T4 ±30°。上机前核实实际装载的关节桥和 RT 都采用现场范围。在控制工具仓库根目录导出：
 
 ```bash
 s600_package='工控机_控制/src/ros2_shm_control'
@@ -131,7 +132,8 @@ CONDA_PREFIX=/home/mobilebot/miniconda3/envs/mujoco \
 `side="right"`、当前 `~/state` 的 `epoch`、请求时刻 `stamp` 和最长 0.4 秒 `valid_for`。
 有 Tracer 时还需完成上一轮停车确认并有新鲜静止反馈。
 
-服务成功表示 Orin 已发送。`~/state.right_hand` 记录动作号、结果和 RT 的 `[动作号, 阶段, 结果]`。
+开手前用 `execution/lease` 以 `owner=right_hand` 获得保持态租约，并在动作完成前续租。开手请求携带
+`lease_id` 和 `epoch`。服务成功表示 Orin 已发送。`~/state.right_hand` 记录动作号、结果和 RT 的 `[动作号, 阶段, 结果]`。
 任务以 `outcome="reached"` 确认 RT 到位并回到待机。动作执行中切换控制源会被拒绝。
 此时调用 `cancel` 或 `release` 释放整条 S600 RT 会话，由 RT 完成设备侧退出。新会话由现场重新接管。
 
@@ -139,6 +141,9 @@ CONDA_PREFIX=/home/mobilebot/miniconda3/envs/mujoco \
 控制服务支持 ROS 命名空间，同一台 S600 的设备话题仍由一个执行出口独占。
 启动前确认设备域中只有部署约定的一个控制实例。
 软件报告的 CSP 保持、RT 释放回执和现场确认的物理停稳分别记录。
+整身命令先提交上身，收到对应 RT 接纳后才下发非零底盘速度。`sent_stamp_ns`、`rt_accepted_stamp_ns`、
+`base_rt_accepted_stamp_ns` 与 `stop` 分别记录发布、接纳、底盘关联接纳与停稳状态。
+`rt_ack_timeout_s` 默认 0.1 秒，内部选源的 `source_ready_timeout_s` 默认 10 秒。
 
 2026-12-01，116 在独立 ROS 域用按 .118 协议编译的关节桥及无硬件 CSP 夹具完成接管、互切、取消、释放、
 重新接管和断流，并复验原共享内存模拟链路。实机协议验证日志见
