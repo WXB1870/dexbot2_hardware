@@ -18,7 +18,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
-from trajectory_msgs.msg import MultiDOFJointTrajectory, MultiDOFJointTrajectoryPoint
+from trajectory_msgs.msg import JointTrajectoryPoint, MultiDOFJointTrajectory, MultiDOFJointTrajectoryPoint
 
 from bindu_interfaces.msg import MotionCommand, VRInput
 from bindu_interfaces.srv import GripperControl, Lease, SubmitMotion
@@ -191,17 +191,18 @@ class Probe(Node):
         self.until(lambda: self.at('holding') and not self.state['lease_active'] and
                    self.state['stop'].get('base', 'confirmed') == 'confirmed', 6., 'old lease stopped')
 
-    def send_motion(self, grant, name, positions, *, source_stamp=None, velocity=None):
+    def send_motion(self, grant, name, positions, *, source_stamp=None, velocity=None,
+                    mode='joint_target', points=(), revision=0):
         if self.motion_client is None:
             self.motion_client = self.create_client(SubmitMotion, 'execution/submit')
             assert self.motion_client.wait_for_service(timeout_sec=3.)
         motion = MotionCommand(
             schema_version=2, runtime_mode='real', command_id=name, task_id='fixture',
             profile_hash=grant.profile_hash, lease_id=grant.lease_id, epoch=grant.epoch,
-            mode='joint_target', resource_groups=['left_arm', 'right_arm'],
+            mode=mode, resource_groups=['left_arm', 'right_arm'],
             stamp=source_stamp or self.get_clock().now().to_msg(), valid_for=.8,
             joint_names=[f'{side}_joint{i}' for side in ('left', 'right') for i in range(1, 8)],
-            positions=list(positions))
+            positions=list(positions), points=list(points), expected_revision=revision)
         if velocity is not None:
             motion.mode = 'whole_body_target'
             motion.resource_groups = ['left_arm', 'right_arm', 'base']
@@ -209,6 +210,35 @@ class Probe(Node):
         future = self.motion_client.call_async(SubmitMotion.Request(command=motion))
         self.until(future.done, 2., name)
         return future.result()
+
+    def run_vla_formats(self, fixture_pid):
+        self.prepare_and_arm(fixture_pid)
+        grant = self.lease('acquire', owner='fixture-vla', resources=('left_arm', 'right_arm'))
+        assert grant.ok, grant
+        self.until(lambda: self.at('active', 'external'), 3., 'joint-only VLA lease')
+        target = self.positions[-1][:14]
+        seed = target[7]
+        target[7] += .004
+        single = self.send_motion(grant, 'vla-position', target)
+        assert single.accepted, single
+        self.until(lambda: self.positions[-1][7] > seed + .002, .65, 'position stream follows target')
+        point = JointTrajectoryPoint(positions=list(target), velocities=[0.] * 14)
+        point.positions[7] += .005
+        point.time_from_start.nanosec = 400_000_000
+        finite = self.send_motion(grant, 'vla-timed', (), points=(point,), mode='finite_trajectory')
+        assert finite.accepted, finite
+        self.until(lambda: self.positions[-1][7] > seed + .008, .65, 'timed joint target')
+        held_until = time.monotonic() + .25
+        self.until(lambda: time.monotonic() >= held_until, .5, 'finite endpoint holds through RT watchdog window')
+        assert self.at('active', 'external') and self.state['write_enable'] == 1
+        point.positions[7] += .004
+        chunk = self.send_motion(grant, 'vla-chunk', (), points=(point,), mode='joint_reference_segment',
+                                 revision=self.state['revision'])
+        assert chunk.accepted, chunk
+        self.until(lambda: self.positions[-1][7] > seed + .011, .65, 'timed joint reference segment')
+        self.request('release')
+        self.until(lambda: self.at('idle') and not self.count_publishers(self.topic), 6., 'released')
+        print('PASS VLA absolute joint target, finite trajectory and timed segment', flush=True)
 
     def run_lease_handoff(self, fixture_pid):
         self.until(lambda: len(self.positions) >= 20 and self.at('idle'), 5., 'bridge ready')
@@ -657,6 +687,7 @@ def main():
     scenario.add_argument('--lease-handoff', action='store_true')
     scenario.add_argument('--prepare-peer')
     scenario.add_argument('--whole-body-fault', action='store_true')
+    scenario.add_argument('--vla-formats', action='store_true')
     scenario.add_argument('--shutdown-outlet', type=int)
     parser.add_argument('--shutdown-signal', choices=('SIGTERM', 'SIGINT'), default='SIGTERM')
     parser.add_argument('--online-reference', action='store_true')
@@ -667,7 +698,7 @@ def main():
     args = parser.parse_args()
     name = Path(os.readlink(f'/proc/{args.fixture_pid}/exe')).name
     expected = 'csp_handoff_fixture' if (
-        args.lease_handoff or args.prepare_peer or args.whole_body_fault or args.shutdown_outlet
+        args.lease_handoff or args.prepare_peer or args.whole_body_fault or args.shutdown_outlet or args.vla_formats
     ) else 'dexbot2_csp_fixture'
     if (name != expected or os.environ.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST' or
             os.environ.get('ROS_DOMAIN_ID', '0') == '0'):
@@ -688,6 +719,8 @@ def main():
             probe.run_prepare_race(args.prepare_peer)
         elif args.whole_body_fault:
             probe.run_whole_body_fault(args.fixture_pid)
+        elif args.vla_formats:
+            probe.run_vla_formats(args.fixture_pid)
         elif args.shutdown_outlet:
             probe.run_shutdown(args.fixture_pid, args.shutdown_outlet, getattr(signal, args.shutdown_signal))
         elif args.right_hand_release:

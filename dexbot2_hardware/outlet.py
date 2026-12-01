@@ -20,6 +20,7 @@ from bindu_contracts.contracts import Feedback, Motion
 from bindu_contracts.resources import package_share
 from bindu_contracts.teleoperation import VRFrame
 from bindu_execution.executor import Rejected, StreamingExecutor
+from bindu_execution.interpolation import PreparedSegment, State
 from bindu_interfaces.msg import MotionCommand, VRInput
 from bindu_interfaces.srv import GripperControl, Lease, SubmitMotion
 from bindu_runtime.common import EVENT_QOS, seconds, spin, stamp
@@ -29,6 +30,41 @@ from bindu_runtime.robot_setup import RobotSetup
 from .device import Dexbot2Device, Dexbot2RealSession, Dexbot2RtObserver
 from .sources import Dexbot2Mpc, Dexbot2MpcReference, Dexbot2Teleop
 from .tracer import Dexbot2Tracer
+
+
+class Dexbot2Executor(StreamingExecutor):
+    sampled_stream = True
+
+    def initial_reference(self, names, switch):
+        if self.path is not None or self.held_references:
+            return super().initial_reference(names, switch)
+        anchor = self.io._anchor(self.io.observer.sample)
+        return State.rest(anchor[name] for name in names)
+
+    def prepare_path(self, motion, now):
+        if motion.mode not in ('joint_target', 'whole_body_target'):
+            return super().prepare_path(motion, now)
+        previous = self.applied
+        if self.active is not None and motion.positions == self.active.positions:
+            return self.path
+        initial = self.initial_reference(motion.names, now)
+        if self.io.requested not in ('mpc', 'mpc_fixed'):
+            return PreparedSegment.stream_target(self.profile, motion.names, initial, motion.positions, now)
+
+        # As in Snowbot, use committed goals at source time and reserve speed
+        # for catching up. The current curve's derivative carries continuity.
+        hint = (0.,) * len(motion.names)
+        if previous is not None and previous.epoch == motion.epoch:
+            dt = motion.stamp - previous.stamp
+            if .005 <= dt <= min(.1, self.profile.max_tick_gap):
+                weight = dt / (dt + .04)
+                hint = []
+                for name, goal, prior, speed in zip(motion.names, motion.positions, previous.positions, initial.v):
+                    cap = .8 * self.profile.speed(name)
+                    trend = max(-cap, min(cap, (goal - prior) / dt))
+                    estimate = speed + weight * (trend - speed)
+                    hint.append(0. if goal == prior else max(-cap, min(cap, estimate)))
+        return PreparedSegment.tracking_target(self.profile, motion.names, initial, motion.positions, hint, now)
 
 
 class Dexbot2Execution:
@@ -380,7 +416,7 @@ class Dexbot2Real(Dexbot2Node):
             profile = replace(profile, capabilities=(*profile.capabilities, 'base_velocity'),
                               base_limits={'linear_velocity': self.base.wheel_cap,
                                            'angular_velocity': 2 * self.base.wheel_cap / self.base.track})
-        self.engine = self.execution.engine = StreamingExecutor(profile, self, runtime_mode='real')
+        self.engine = self.execution.engine = Dexbot2Executor(profile, self, runtime_mode='real')
         self.create_service(Lease, 'execution/lease', self._lease)
         self.create_service(SubmitMotion, 'execution/submit', self._submit_service)
         self.create_subscription(MotionCommand, 'execution/targets', self._stream, 8)
@@ -685,6 +721,9 @@ class Dexbot2Real(Dexbot2Node):
             raise Rejected('ACTUATION_LIMIT') from exc
 
     def write_joints(self, target):
+        if self.pending_base is not None:
+            return False
+        self.real_session.check_target(target, self.observer.sample)
         self._publish_target(target)
 
     def write_combined(self, target, velocity):
@@ -692,8 +731,7 @@ class Dexbot2Real(Dexbot2Node):
             self.base.pub.publish(self.base.command(velocity))
             self.pending_base = None
             self.base_ack_stamp_ns = 0
-            self._publish_target(target)
-            return
+            return self.write_joints(target)
         if self.pending_base is not None:
             return False
         now = self._now()
@@ -703,6 +741,8 @@ class Dexbot2Real(Dexbot2Node):
             self.reason = 'DEXBOT2_RT_ACCEPTANCE_BUDGET'
             self.engine.halt(now, self.reason)
             return False
+        self.base.check_velocity(velocity)
+        self.real_session.check_target(target, self.observer.sample)
         deadline = min(expires, now + self.rt_ack_timeout)
         self.pending_base = self._publish_target(target), motion, deadline
 
@@ -864,7 +904,7 @@ class Dexbot2Real(Dexbot2Node):
 
     def _device_report(self):
         report = {'base_phase': self.base.phase} if self.base is not None else {}
-        report.update(lease_active=bool(self.engine.lease_id), stop=self.stop_status())
+        report.update(lease_active=bool(self.engine.lease_id), revision=self.engine.revision, stop=self.stop_status())
         sample = self.observer.latest(time.monotonic())
         report['rt_accepted_stamp_ns'] = sample.accepted_stamp_ns if sample is not None else 0
         report['base_rt_accepted_stamp_ns'] = self.base_ack_stamp_ns

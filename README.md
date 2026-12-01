@@ -126,6 +126,16 @@ CONDA_PREFIX=/home/mobilebot/miniconda3/envs/mujoco \
 `whole_body_target`，`resource_groups` 包含关节组和 `base`。底盘速度与关节位置共用一个来源时刻和有效期。
 `~/state.stop` 分别报告关节和底盘的保持或停车证据。另一客户端持有或仍在结束 Lease 时返回 `BUSY`。
 
+PICO 关节目标流由 Bindu 的 `stream_target()` 整形。OCS2 的关节目标用 `tracking_target()`，
+根据同一 Lease 下已下发目标的源时间估算速度趋势，沿用已接纳参考的关节位置、速度和加速度。
+VLA 按输出格式接入现有入口：
+
+| 输出 | 使用的入口 |
+|---|---|
+| 实时绝对关节目标 | Lease 下的 `joint_target`，使用 `stream_target()`。带底盘速度则提交 `whole_body_target`，先等本帧 RT 回执再放行底盘。 |
+| 有时间偏移的关节动作块 | `finite_trajectory` 或 `joint_reference_segment`。保留点的时间和可选速度、加速度，分段续接携带 `~/state.revision`。关节动作块使用不含底盘的 Lease。 |
+| 带时间戳的末端位姿 | 固定段使用 `mpc/fixed_reference`，移动段使用已配置的 `mpc_reference_topic`。关节输出使用 MPC 的跟踪路径。 |
+
 配置 `right_hand_release_rad` 后，任务可通过 `~/open_right_hand` 提交有限右手开合指令中的 open 动作。
 配置填写经现场确认的 15 路设备弧度位置，按拇、食、中、无名、小指排列，每指为末节俯仰、关节俯仰、偏航。
 服务复用 `bindu_interfaces/srv/GripperControl`。在 CSP 保持且无选中源时，发送 `operation="open"`、
