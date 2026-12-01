@@ -341,9 +341,15 @@ class Dexbot2Mpc:
             self.pending = None
             if lease != execution.active_epoch:
                 return
+            # A cold solve can consume most of the sample budget. Use that first
+            # result only to maintain the frozen hold when RT has too little time.
+            hold = (execution.engine is not None and velocity is not None and
+                    velocity != (0., 0.) and execution.last_observed == execution.started_at and
+                    deadline - now < 2 * execution.profile.control_period)
             accepted = execution.submit_mpc(lease, {name: speeds[name] for name in self.command_joints},
-                                            observed, deadline, now, monotonic_now, base_velocity=velocity)
-            if accepted and ref_stamp is not None:
+                                            observed, deadline, now, monotonic_now,
+                                            base_velocity=velocity, hold=hold)
+            if accepted and not hold and ref_stamp is not None:
                 if execution.engine is None:
                     self.mark_applied_reference(ref_stamp, now)
                 else:

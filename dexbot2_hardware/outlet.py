@@ -87,9 +87,12 @@ class Dexbot2Execution:
         reference = {**self.reference, **target}
         return self._submit(reference, observed, valid_until, now, monotonic_now)
 
-    def submit_mpc(self, session, velocities, observed, valid_until, now, monotonic_now, *, base_velocity=None):
+    def submit_mpc(self, session, velocities, observed, valid_until, now, monotonic_now, *,
+                   base_velocity=None, hold=False):
         if not self._current(session, 'mpc', observed, valid_until, now, monotonic_now):
             return False
+        if hold:
+            return self._submit(self.reference, observed, valid_until, now, monotonic_now, (0., 0.))
         dt = observed - self.last_observed
         if dt > self.profile.max_tick_gap or velocities.keys() != self.reference.keys():
             raise ValueError('DEXBOT2_MPC_JOINTS_OR_INTERVAL')
@@ -420,6 +423,30 @@ class Dexbot2Real(Dexbot2Node):
                 sample is None or not sample.status.write_enable or sample.identity != self.real_session.identity
                 or sample.status.state != self.real_session.ACTIVE or sample.positions is None):
             self._abort('DEXBOT2_RT_CSP_LOST')
+            return
+        pending = self.pending_base
+        if pending is None or sample is None or not sample.acknowledges(pending[0]):
+            return
+
+        # Consume the acknowledgement on arrival. The next control tick can
+        # fall after the source deadline even when RT accepted this frame in time.
+        mark, motion, deadline = pending
+        try:
+            self.real_session._check_csp(sample)
+            if self.base.latest(self._now()) is None:
+                raise ValueError('DEXBOT2_TRACER_FEEDBACK_LOST')
+            command = self.base.command(motion.base_velocity)
+            now = self._now()
+            if now >= deadline:
+                raise ValueError('DEXBOT2_RT_ACCEPTANCE_TIMEOUT')
+            self._require_rt_ack(sample, now)
+            self.engine.check_lease(motion.lease_id, motion.epoch, now)
+            self.base.pub.publish(command)
+        except (KeyError, OSError, RuntimeError, ValueError) as exc:
+            self._abort(str(exc))
+            return
+        self.base_ack_stamp_ns = mark
+        self.pending_base = None
 
     def _snapshot(self, now, monotonic_now):
         sample = self.observer.latest(monotonic_now)
@@ -661,18 +688,23 @@ class Dexbot2Real(Dexbot2Node):
         self._publish_target(target)
 
     def write_combined(self, target, velocity):
-        now = self._now()
         if velocity == (0., 0.):
             self.base.pub.publish(self.base.command(velocity))
             self.pending_base = None
             self.base_ack_stamp_ns = 0
-        elif self.pending_base is not None:
+            self._publish_target(target)
+            return
+        if self.pending_base is not None:
             return False
-        mark = self._publish_target(target)
-        if velocity != (0., 0.):
-            motion = self.engine.stream_state.active
-            deadline = min(motion.stamp + motion.valid_for, now + self.rt_ack_timeout)
-            self.pending_base = mark, velocity, deadline
+        now = self._now()
+        motion = self.engine.stream_state.active
+        expires = motion.stamp + motion.valid_for
+        if expires - now < min(self.robot.profile.control_period, self.rt_ack_timeout):
+            self.reason = 'DEXBOT2_RT_ACCEPTANCE_BUDGET'
+            self.engine.halt(now, self.reason)
+            return False
+        deadline = min(expires, now + self.rt_ack_timeout)
+        self.pending_base = self._publish_target(target), motion, deadline
 
     def _require_rt_ack(self, sample, now):
         if (sample is None or sample.identity != self.real_session.identity or
@@ -681,19 +713,12 @@ class Dexbot2Real(Dexbot2Node):
                 not -1e-6 <= now - sample.accepted_stamp_ns * 1e-9 <= self.rt_ack_timeout):
             raise ValueError('DEXBOT2_RT_ACCEPTANCE_LOST')
 
-    def _advance_base(self, sample, now):
+    def _watch_base_ack(self, sample, now):
         if self.pending_base is None and not self.base_ack_stamp_ns:
             return
         self._require_rt_ack(sample, now)
-        if self.pending_base is None:
-            return
-        mark, velocity, deadline = self.pending_base
-        if now >= deadline:
+        if self.pending_base is not None and now >= self.pending_base[2]:
             raise ValueError('DEXBOT2_RT_ACCEPTANCE_TIMEOUT')
-        if sample.acknowledges(mark):
-            self.base.pub.publish(self.base.command(velocity))
-            self.base_ack_stamp_ns = mark
-            self.pending_base = None
 
     def _send(self, positions, arm_mode, hand_action):
         return super()._publish(positions, arm_mode=arm_mode,
@@ -835,7 +860,7 @@ class Dexbot2Real(Dexbot2Node):
             if motion is self.engine.stream_state.applied:
                 self.mpc.mark_applied_reference(reference_stamp, now)
                 self.mpc.submitted_reference = None
-        self._advance_base(feedback, now)
+        self._watch_base_ack(feedback, now)
 
     def _device_report(self):
         report = {'base_phase': self.base.phase} if self.base is not None else {}

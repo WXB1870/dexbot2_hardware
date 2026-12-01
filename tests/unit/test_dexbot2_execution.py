@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
+from bindu_execution.executor import StreamingExecutor
 from bindu_runtime.robot_setup import RobotSetup
 
 from dexbot2_hardware.device import Dexbot2Device, Dexbot2RealSession, Dexbot2RtObserver, Dexbot2Status
@@ -209,6 +210,83 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         self.assertFalse(report(9, 10, 1000, writer=2).acknowledges(900))
         self.assertTrue(report(10, 11, 1100, writer=2).acknowledges(1000))
         self.assertFalse(report(0, 11, 1200, writer=2, enabled=0).acknowledges(1000))
+
+    def base_ack_outlet(self, now):
+        mark = 1_000_000_000
+        motion = SimpleNamespace(lease_id='active', epoch=5, base_velocity=(.02, 0.))
+        sample = SimpleNamespace(
+            accepted_stamp_ns=mark, identity=(1, 2), positions={'j': 0.},
+            status=SimpleNamespace(state=3, write_enable=True))
+        sample.acknowledges = lambda stamp: sample.accepted_stamp_ns >= stamp
+        engine = SimpleNamespace(lease_id=motion.lease_id, epoch=motion.epoch, expires=2.)
+        engine.check_lease = lambda *args: StreamingExecutor.check_lease(engine, *args)
+        outlet = SimpleNamespace(
+            observer=SimpleNamespace(observe=Mock(), sample=sample),
+            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=round(now * 1e9))),
+            _now=lambda: now, _abort=Mock(), rt_ack_timeout=.1,
+            real_session=SimpleNamespace(phase='active', ACTIVE=3, identity=(1, 2), _check_csp=Mock()),
+            engine=engine, base=SimpleNamespace(latest=Mock(return_value=True), command=Mock(), pub=Mock()),
+            pending_base=(mark, motion, 1.02824), base_ack_stamp_ns=0)
+        outlet._require_rt_ack = lambda *args: Dexbot2Real._require_rt_ack(outlet, *args)
+        return outlet, mark
+
+    def test_rt_ack_is_consumed_between_control_ticks(self):
+        outlet, mark = self.base_ack_outlet(1.02171)
+        status = SimpleNamespace(data='matched RT report')
+        Dexbot2Real._observe_status(outlet, status)
+        Dexbot2Real._observe_status(outlet, status)
+        Dexbot2Real._watch_base_ack(outlet, outlet.observer.sample, 1.03816)
+        outlet.base.command.assert_called_once_with((.02, 0.))
+        outlet.base.pub.publish.assert_called_once_with(outlet.base.command.return_value)
+        self.assertEqual(outlet.base_ack_stamp_ns, mark)
+        self.assertIsNone(outlet.pending_base)
+        outlet._abort.assert_not_called()
+
+    def test_expired_or_unauthorized_rt_ack_cannot_send_base(self):
+        for failure in ('DEXBOT2_RT_ACCEPTANCE_TIMEOUT', 'INVALID_LEASE',
+                        'DEXBOT2_TRACER_FEEDBACK_LOST', 'DEXBOT2_RT_CSP_LOST'):
+            with self.subTest(failure=failure):
+                outlet, _ = self.base_ack_outlet(1.02171)
+                if failure == 'DEXBOT2_RT_ACCEPTANCE_TIMEOUT':
+                    outlet._now = lambda: 1.02824
+                elif failure == 'INVALID_LEASE':
+                    outlet.engine.epoch += 1
+                elif failure == 'DEXBOT2_TRACER_FEEDBACK_LOST':
+                    outlet.base.latest.return_value = None
+                else:
+                    outlet.real_session._check_csp.side_effect = ValueError(failure)
+                Dexbot2Real._observe_status(outlet, SimpleNamespace(data='matched RT report'))
+                outlet.base.pub.publish.assert_not_called()
+                outlet._abort.assert_called_once_with(failure)
+
+    def test_missing_rt_ack_still_expires_in_watchdog(self):
+        outlet, mark = self.base_ack_outlet(1.02171)
+        outlet.observer.sample.accepted_stamp_ns = mark - 1
+        Dexbot2Real._observe_status(outlet, SimpleNamespace(data='older RT report'))
+        outlet.base.pub.publish.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'DEXBOT2_RT_ACCEPTANCE_TIMEOUT'):
+            Dexbot2Real._watch_base_ack(outlet, outlet.observer.sample, 1.02824)
+
+    def test_combined_publish_requires_remaining_ack_budget(self):
+        outlet, _ = self.base_ack_outlet(1.02171)
+        outlet.pending_base = None
+        outlet.robot = self.robot
+        outlet.engine.stream_state = SimpleNamespace(active=SimpleNamespace(stamp=.93171, valid_for=.1))
+        outlet._publish_target = Mock()
+        outlet.engine.halt = Mock()
+        self.assertIs(Dexbot2Real.write_combined(outlet, {'j': 0.}, (.02, 0.)), False)
+        outlet._publish_target.assert_not_called()
+        outlet.base.pub.publish.assert_not_called()
+        outlet.engine.halt.assert_called_once_with(1.02171, 'DEXBOT2_RT_ACCEPTANCE_BUDGET')
+
+    def test_mpc_startup_hold_neither_integrates_nor_advances_the_arm_target(self):
+        positions = self.capture(1., .1).positions
+        session = self.execution.begin('mpc', positions, 1., 10.)
+        self.execution.limit_mpc_position = Mock(side_effect=AssertionError('hold is already frozen'))
+        with patch.object(self.execution, '_submit', return_value=True) as submit:
+            self.assertTrue(self.execution.submit_mpc(session, {}, 1.02, 1.1, 1.08, 10.08,
+                                                      base_velocity=(.02, 0.), hold=True))
+        submit.assert_called_once_with(self.execution.reference, 1.02, 1.1, 1.08, 10.08, (0., 0.))
 
     def test_expiry_cannot_create_a_second_packet(self):
         mpc = self.execution.begin('mpc', self.capture(1., .1).positions, 1., 10.)
