@@ -200,6 +200,7 @@ class Dexbot2Mpc:
         self.names = ()
         self.pending = None
         self.last_requested = 0.
+        self.warmup = None
 
     @classmethod
     def warm_model(cls, urdf):
@@ -268,6 +269,10 @@ class Dexbot2Mpc:
             source = cls(args, joints, joints + passive, context=context, reference=reference,
                          anchor=(*pose.translation, *quaternion, *planar_anchor), compliance=compliance,
                          tracer=tracer, coupled_calf=waist, nominal_base=nominal_base, gated_motion=gated_motion)
+            # The first numerical solve is slower than subsequent iterations. Complete it
+            # in CSP hold, before selecting the source. Discard its control output.
+            source.warmup = (base.pose if tracer is not None else (), dict(measured),
+                             rows if reference is not None else ())
         except BaseException:
             directory.cleanup()
             raise
@@ -290,21 +295,42 @@ class Dexbot2Mpc:
         return line.decode().split()
 
     def ready(self):
-        if self.names:
-            return True
-        reply = self._read()
-        if reply is None:
-            return False
-        names = reply[1:]
-        if (reply[0:1] != ['ready'] or len(set(names)) != len(names) or
-                not self.solve_joints <= set(names) <= self.model_joints):
-            raise RuntimeError('DEXBOT2_MPC_JOINT_ORDER')
-        self.names = tuple(names)
+        if not self.names:
+            reply = self._read()
+            if reply is None:
+                return False
+            names = reply[1:]
+            if (reply[0:1] != ['ready'] or len(set(names)) != len(names) or
+                    not self.solve_joints <= set(names) <= self.model_joints):
+                raise RuntimeError('DEXBOT2_MPC_JOINT_ORDER')
+            self.names = tuple(names)
+            if self.warmup is not None:
+                base, positions, rows = self.warmup
+                values = [0., *base, *(positions[name] for name in names)]
+                if rows:
+                    values.extend((len(rows), *(value for row in rows for value in row)))
+                self.unsent = (' '.join(map(str, values)) + '\n').encode()
+        if self.warmup is not None:
+            if self.unsent:
+                self._flush_request()
+                if self.unsent:
+                    return False
+            reply = self._read()
+            if reply is None:
+                return False
+            size = (12 if self.tracer is not None else 10) + len(self.names)
+            if (reply[:1] != ['input'] or len(reply) != size or
+                    not all(math.isfinite(float(value)) for value in reply[1:])):
+                raise RuntimeError('DEXBOT2_MPC_WARMUP_FAILED:' + ' '.join(reply))
+            self.warmup = None
         return True
 
     def _write_request(self, now):
         if now >= self.pending[1]:
             raise TimeoutError('DEXBOT2_MPC_REQUEST_EXPIRED')
+        self._flush_request()
+
+    def _flush_request(self):
         try:
             count = os.write(self.process.stdin.fileno(), self.unsent)
         except BlockingIOError:
@@ -341,7 +367,7 @@ class Dexbot2Mpc:
             self.pending = None
             if lease != execution.active_epoch:
                 return
-            # A cold solve can consume most of the sample budget. Use that first
+            # A slow first live solve can consume most of the sample budget. Use that
             # result only to maintain the frozen hold when RT has too little time.
             hold = (execution.engine is not None and velocity is not None and
                     velocity != (0., 0.) and execution.last_observed == execution.started_at and
@@ -355,13 +381,14 @@ class Dexbot2Mpc:
                 else:
                     self.submitted_reference = execution.engine.stream_state.active, ref_stamp
 
-        if feedback.stamp > max(execution.started_at, self.last_requested):
+        observed = feedback.measured_at
+        if max(execution.started_at, self.last_requested) < observed <= now < observed + execution.profile.max_tick_gap:
             tolerance = execution.profile.feedback_tolerances['joint_position']
             if any(abs(feedback.positions[name] - q) > tolerance
                    for name, q in self.context.items() if name not in self.names):
                 raise ValueError('DEXBOT2_MPC_FIXED_JOINTS_MISMATCH')
-            values = [feedback.stamp - execution.started_at]
-            deadline = feedback.stamp + execution.profile.max_tick_gap
+            values = [observed - execution.started_at]
+            deadline = observed + execution.profile.max_tick_gap
             if base is not None:
                 values.extend(base.pose)
                 deadline = min(deadline, base.stamp + execution.profile.max_tick_gap,
@@ -384,9 +411,9 @@ class Dexbot2Mpc:
                 values.extend((len(rows), *(value for row in rows for value in row)))
                 deadline = min(deadline, reference.expires)
             self.unsent = (' '.join(map(str, values)) + '\n').encode()
-            self.pending = (feedback.stamp, deadline, reference.stamp if reference is not None else None,
+            self.pending = (observed, deadline, reference.stamp if reference is not None else None,
                             execution.active_epoch)
-            self.last_requested = feedback.stamp
+            self.last_requested = observed
             self._write_request(now)
 
     def mark_applied_reference(self, stamp, now):

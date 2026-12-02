@@ -162,24 +162,34 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         source._write_request = lambda now: setattr(source, 'unsent', b'')
         source._read = lambda: ['input', *(['0'] * 11), '1', *(['0'] * (len(source.names) - 1))]
         source.reference = lambda: hold
-        sample = SimpleNamespace(positions=feedback.positions, stamp=1.06)
+        sample = SimpleNamespace(positions=feedback.positions, stamp=1.06, measured_at=.99)
         source.tick(self.execution, sample, 1.07, 10.07)
+        self.assertIsNone(source.pending)  # captured before this source owned the arms
+        sample.measured_at = 1.05
+        source.tick(self.execution, sample, 1.07, 10.07)
+        self.assertAlmostEqual(source.pending[0], 1.05)
+        self.assertAlmostEqual(source.pending[1], 1.15)
         source.reference = lambda: travelling
         source.tick(self.execution, sample, 1.08, 10.08)
         self.assertEqual(source.applied_reference, (1.01, 1.08))
 
-        sample.stamp = 1.12
+        sample.stamp = sample.measured_at = 1.12
         source.tick(self.execution, sample, 1.13, 10.13)
         source.reference = lambda: hold
         source.tick(self.execution, sample, 1.14, 10.14)
         self.assertEqual(source.applied_reference, (1.075, 1.14))
         self.assertEqual(len(self.sent), 2)
 
-        sample.stamp = 1.16
+        sample.stamp = sample.measured_at = 1.16
         source.tick(self.execution, sample, 1.17, 10.17)
         self.execution.end()
         self.execution.begin('mpc', rt.reference, 1.17, 10.17)
         source.tick(self.execution, sample, 1.18, 10.18)
+        self.assertEqual(len(self.sent), 2)
+
+        sample.measured_at, sample.stamp = 1.171, 1.281
+        source.tick(self.execution, sample, 1.282, 10.282)
+        self.assertIsNone(source.pending)
         self.assertEqual(len(self.sent), 2)
 
     def test_rt_acknowledges_previous_write_with_newer_sample_pending(self):
@@ -218,7 +228,8 @@ class Dexbot2ExecutionTests(unittest.TestCase):
             accepted_stamp_ns=mark, identity=(1, 2), positions={'j': 0.},
             status=SimpleNamespace(state=3, write_enable=True))
         sample.acknowledges = lambda stamp: sample.accepted_stamp_ns >= stamp
-        engine = SimpleNamespace(lease_id=motion.lease_id, epoch=motion.epoch, expires=2.)
+        engine = SimpleNamespace(lease_id=motion.lease_id, epoch=motion.epoch, expires=2.,
+                                 stream_state=SimpleNamespace(active=motion), applied=None)
         engine.check_lease = lambda *args: StreamingExecutor.check_lease(engine, *args)
         outlet = SimpleNamespace(
             observer=SimpleNamespace(observe=Mock(), sample=sample),
@@ -227,6 +238,7 @@ class Dexbot2ExecutionTests(unittest.TestCase):
             real_session=SimpleNamespace(phase='active', ACTIVE=3, identity=(1, 2), _check_csp=Mock()),
             engine=engine, base=SimpleNamespace(latest=Mock(return_value=True), command=Mock(), pub=Mock()),
             pending_base=(mark, motion, 1.02824), base_ack_stamp_ns=0)
+        outlet.mpc = None
         outlet._require_rt_ack = lambda *args: Dexbot2Real._require_rt_ack(outlet, *args)
         return outlet, mark
 
@@ -238,6 +250,7 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         Dexbot2Real._watch_base_ack(outlet, outlet.observer.sample, 1.03816)
         outlet.base.command.assert_called_once_with((.02, 0.))
         outlet.base.pub.publish.assert_called_once_with(outlet.base.command.return_value)
+        self.assertIs(outlet.engine.applied, outlet.engine.stream_state.active)
         self.assertEqual(outlet.base_ack_stamp_ns, mark)
         self.assertIsNone(outlet.pending_base)
         outlet._abort.assert_not_called()
@@ -258,6 +271,114 @@ class Dexbot2ExecutionTests(unittest.TestCase):
                 Dexbot2Real._observe_status(outlet, SimpleNamespace(data='matched RT report'))
                 outlet.base.pub.publish.assert_not_called()
                 outlet._abort.assert_called_once_with(failure)
+
+    def test_superseded_rt_ack_does_not_release_old_velocity(self):
+        outlet, _ = self.base_ack_outlet(1.02171)
+        previous = outlet.pending_base[1]
+        outlet.engine.stream_state.active = SimpleNamespace(lease_id=previous.lease_id, epoch=previous.epoch,
+                                                           base_velocity=(0., 0.))
+        Dexbot2Real._observe_status(outlet, SimpleNamespace(data='late acknowledgement for old motion'))
+        self.assertIsNone(outlet.pending_base)
+        self.assertIsNone(outlet.engine.applied)
+        outlet.base.pub.publish.assert_not_called()
+        outlet._abort.assert_not_called()
+
+    def test_tracer_needs_a_continuous_can_rest_window(self):
+        base = Dexbot2Tracer.__new__(Dexbot2Tracer)
+        base.phase, base.timeout, base.stop_timeout, base.pub = 'active', .1, 1., Mock()
+        base._zero, base._drop, base.rest_limits = Mock(), Mock(), (.01, .01)
+        base.latest = lambda now: SimpleNamespace(can_stamp=now, velocity=(0., 0.))
+        base.stop(50., 80.)
+        for offset in (.01, .26, .31, .38, .44):
+            base.step_stop(50.+offset, 80.+offset)
+            self.assertEqual(base.phase, 'stopping')
+        base.step_stop(50.47, 80.47)
+        self.assertEqual(base.phase, 'stopped')
+        rig = SimpleNamespace(real_session=SimpleNamespace(phase='holding'), base=base, _now=lambda:50.48)
+        self.assertEqual(Dexbot2Real.stop_status(rig)['base'], 'confirmed')
+        base.latest = lambda now: None
+        self.assertEqual(Dexbot2Real.stop_status(rig)['base'], 'unknown')
+        base.latest = lambda now: SimpleNamespace(can_stamp=now, velocity=(0., 0.))
+        self.assertFalse(base.confirmed_rest(51.))
+        base._observe_rest(51.075, (.02, 0.))  # A nonzero CAN frame between two control ticks.
+        for t in (51.08, 51.16, 51.24):
+            self.assertFalse(base.confirmed_rest(t))
+        self.assertTrue(base.confirmed_rest(51.29))
+
+    def test_releasing_an_idle_lease_in_confirmed_hold_awaits_only_rt_disarm(self):
+        session = Mock(phase='holding', hand_pending=False)
+        engine = SimpleNamespace(stopping=None, lease_id='', halt=Mock())
+        rig = SimpleNamespace(engine=engine, real_session=session, observer=Mock(), _now=lambda:3.,
+                              base=None)
+        Dexbot2Real._request_source(rig, 'release')
+        engine.halt.assert_not_called()
+        session.request_stop.assert_called_once()
+
+        def releasing():
+            session = Dexbot2RealSession(self.robot.profile, self.device, [300.] * 14, Mock(), Mock())
+            session.identity, session.phase = (1,2), 'holding'
+            session.request_stop(SimpleNamespace(rt_ns=10), 3., release=True)
+            return session
+
+        session = releasing()
+        sample = SimpleNamespace(identity=(1,2), rt_ns=10,
+                                 status=SimpleNamespace(state=session.DISARMED, write_enable=False))
+        session.step(sample, 3.01)
+        self.assertFalse(session.release_confirmed)
+        sample.rt_ns, sample.status.write_enable = 11, True
+        session.step(sample, 3.02)
+        self.assertFalse(session.release_confirmed)
+        sample.rt_ns, sample.status.write_enable = 12, False
+        session.step(sample, 3.03)
+        self.assertEqual((session.phase, session.release_confirmed), ('idle', True))
+        session = releasing()
+        sample.identity = (1,3)
+        session.step(sample, 3.01)
+        self.assertEqual((session.phase, session.release_confirmed), ('fault', False))
+
+    def test_release_finishes_owned_stop_before_dropping_rt_authority(self):
+        session = Mock(phase='active', right_hand_release=(), release_confirmed=False)
+        engine = Mock(lease_id='A', stopping=None, stop_fault='')
+        base = Mock(phase='stopping')
+        rig = SimpleNamespace(engine=engine, real_session=session, base=base, nominal_base=False,
+                              observer=Mock(), _now=lambda:3., requested=None, phase='active',
+                              mpc=None, _watch_base_ack=Mock(), release_after_stop=False, reason='')
+        Dexbot2Real._request_source(rig, 'release')
+        engine.halt.assert_called_once_with(3.)
+        self.assertTrue(rig.release_after_stop)
+        engine.lease_id, engine.stopping = '', (None, 'CANCELED')
+        session.phase = 'holding'
+        Dexbot2Real._advance(rig, None, 3.02, 4.02)
+        session.request_stop.assert_not_called()
+        base.phase, engine.stopping = 'stopped', None
+        Dexbot2Real._advance(rig, None, 3.04, 4.04)
+        session.request_stop.assert_called_once_with(None, 4.04, release=True)
+
+    def test_idle_tracer_never_signals_physical_rest(self):
+        session = SimpleNamespace(phase='holding', release_confirmed=False, right_hand_release=())
+        rig = SimpleNamespace(real_session=session, base=SimpleNamespace(phase='idle'),
+                              engine=SimpleNamespace(lease_id='', revision=1), nominal_base=False,
+                              observer=Mock(), reference_topic=None, base_ack_stamp_ns=0)
+        rig.stop_status = lambda: Dexbot2Real.stop_status(rig)
+        self.assertEqual(rig.stop_status(), {'joints':'confirmed'})
+        self.assertEqual(Dexbot2Real._device_report(rig)['stop']['base'], 'unknown')
+
+    def test_motion_deadline_survives_wire_encoding(self):
+        msg = SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace()))
+        sender = SimpleNamespace(count_publishers=lambda _:1, command_topic='test',
+                                 command_type=lambda:msg, command_pub=Mock(), device=self.device,
+                                 last_stamp_ns=0, sent_count=0)
+        sender.command_pub.get_subscription_count.return_value = 1
+        clock = Mock()
+        sender.get_clock = lambda:clock
+        clock.now.return_value.nanoseconds = 1_080_000_000
+        Dexbot2Node._publish(sender,[0.]*48,valid_until=1.1)
+        self.assertEqual(msg.valid_until_ns,1_100_000_000)
+        self.assertEqual(msg.header.stamp.nanosec,80_000_000)
+        clock.now.return_value.nanoseconds = 1_100_000_000
+        with self.assertRaisesRegex(RuntimeError,'COMMAND_EXPIRED'):
+            Dexbot2Node._publish(sender,[0.]*48,valid_until=1.1)
+        sender.command_pub.publish.assert_called_once()
 
     def test_missing_rt_ack_still_expires_in_watchdog(self):
         outlet, mark = self.base_ack_outlet(1.02171)

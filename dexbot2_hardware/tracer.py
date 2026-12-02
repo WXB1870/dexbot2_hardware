@@ -33,6 +33,7 @@ class TracerCanFeedback:
             self.close()
             raise
         self.motion = None
+        self.on_sample = None
 
     def latest(self):
         while True:
@@ -47,6 +48,8 @@ class TracerCanFeedback:
                     sec, ns = struct.unpack('@ll', value)
                     v, yaw_rate = struct.unpack_from('>hh', frame, 8)
                     self.motion = sec + ns * 1e-9, (v * .001, yaw_rate * .001)
+                    if self.on_sample is not None:
+                        self.on_sample(*self.motion)
 
     def close(self):
         self.socket.close()
@@ -90,9 +93,11 @@ class Dexbot2Tracer:
         self.odometry = deque(maxlen=16)
         self.motion = deque(maxlen=16)
         self.phase = 'idle'
-        self.stop_at = self.stop_deadline = self.rest_at = 0.
+        self.stop_at = self.stop_deadline = self.rest_at = self.last_rest_stamp = 0.
         self.feedback_tick = None
         self.feedback_sample = None
+        if isinstance(self.feedback, TracerCanFeedback):
+            self.feedback.on_sample = self._observe_rest
         node.create_subscription(Odometry, self.odom_topic, self.observe, qos_profile_sensor_data)
 
     def observe(self, msg):
@@ -141,6 +146,24 @@ class Dexbot2Tracer:
         return sample is not None and all(abs(speed) <= limit
                                           for speed, limit in zip(sample.velocity, self.rest_limits))
 
+    def _observe_rest(self, stamp, velocity):
+        if self.phase not in ('stopping', 'stopped') or stamp <= self.stop_at or stamp == self.last_rest_stamp:
+            return
+        if not all(abs(speed) <= limit for speed, limit in zip(velocity, self.rest_limits)):
+            self.rest_at = 0.
+        elif not self.rest_at or not 0. < stamp - self.last_rest_stamp <= self.timeout:
+            self.rest_at = stamp
+        self.last_rest_stamp = stamp
+
+    def confirmed_rest(self, now):
+        sample = self.latest(now)
+        if sample is None:
+            self.rest_at = 0.
+            return False
+        self._observe_rest(sample.can_stamp, sample.velocity)
+        return bool(self.rest_at and sample.can_stamp == self.last_rest_stamp and
+                    sample.can_stamp - self.rest_at >= self.REST_SECONDS)
+
     def open(self, sample):
         if self.phase not in ('idle', 'stopped') or not self.still(sample):
             raise ValueError('DEXBOT2_TRACER_NOT_STOPPED')
@@ -175,7 +198,8 @@ class Dexbot2Tracer:
             if self.pub is None:
                 return
             self.phase = 'stopping'
-            self.stop_at, self.stop_deadline, self.rest_at = now, mono + self.stop_timeout, 0.
+            self.stop_at, self.stop_deadline = now, mono + self.stop_timeout
+            self.rest_at = self.last_rest_stamp = 0.
         self._zero()
 
     def _zero(self):
@@ -194,15 +218,10 @@ class Dexbot2Tracer:
             self._zero()
         except (OSError, RuntimeError) as exc:
             self.node.get_logger().error(f'DEXBOT2_TRACER_ZERO_FAILED: {exc}', throttle_duration_sec=.5)
-        sample = self.latest(now)
-        if self.still(sample) and sample.can_stamp > self.stop_at:
-            self.rest_at = self.rest_at or sample.can_stamp
-            if sample.can_stamp - self.rest_at >= self.REST_SECONDS:
-                self.phase = 'stopped'
-                self._drop()
-                return
-        else:
-            self.rest_at = 0.
+        if self.confirmed_rest(now):
+            self.phase = 'stopped'
+            self._drop()
+            return
         if mono > self.stop_deadline:
             self.phase = 'unconfirmed'
             self._drop()

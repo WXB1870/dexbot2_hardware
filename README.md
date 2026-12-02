@@ -1,6 +1,6 @@
 # Dexbot-2 硬件适配
 
-Orin `.114` 使用 [dependencies.repos](dependencies.repos) 锁定的 Bindu 提交。S600 `.118` 配对控制补丁为 `a12c8ec`。每台设备只启动一个命令出口，PICO 与 OCS2 在该出口内选源。
+Orin `.114` 使用 [dependencies.repos](dependencies.repos) 锁定的 Bindu 提交。S600 `.118` 使用以 `a12c8ec` 为基础、包含命令截止时间的配对控制补丁。每台设备只启动一个命令出口，PICO 与 OCS2 在该出口内选源。
 
 ### Dexbot-2 固定底盘模拟器
 
@@ -48,7 +48,7 @@ OCS2 使用论文项目的 `仿真闭环/自主全流程/ocs2_bridge.cpp` 编译
 Orin 的 `dexbot2_real` 直接向 `/robot/joint_position_command` 发布，S600 保留
 `ros2_shm_bridge → SOEM RT`。台架启动前由操作者关闭旧 PICO 或 SDK 的命令发布者。
 给 S600 的更新版关节桥设置 `arm_observation:=true`。
-该参数扩展 `/robot/shm_status`，沿用两机安装的 `RobotCommand` 消息和 S600 当前共享内存协议。
+该参数扩展 `/robot/shm_status`。两机从同一份定义生成 `RobotCommand`。`valid_until_ns` 为上游命令的 ROS 绝对截止时间；S600 在收包时换算为本机单调时钟，到期后桥与 RT 都停止接纳该命令。
 用 `upstream_stamp_ns` 及同序号的 `upstream_sample`、`accepted` 对照上游命令。
 `rt_ns`、`q48`、`csp_reference` 和 `drive_csp_kp` 来自同一个 RT 样本，分别记录时间、实测角、臂位置参考和
 放行位置输出的臂轴已读回的原始驱动 Kp。缺少 `drive_csp_kp` 时入口仍可读反馈，`prepare` 返回
@@ -76,17 +76,16 @@ colcon build --base-paths \
 source install/local_setup.bash
 ```
 
-S600 需要同时重建关节桥和现场所选的 CSP RT 目标。回执用现有共享内存槽和保留能力字段，
-`RobotCommand` 与共享内存布局保持兼容。控制工具本地快照与 `.118` 的躯干角度范围有差别，
+S600 需要同时重建关节桥和现场所选的 CSP RT 目标，并使用共享内存 ABI 4。Orin 同步重建消息后再启动新版实机出口。控制工具本地快照与 `.118` 的躯干角度范围有差别，
 需在现场源码上应用增量补丁，保留现场限位。Orin 首帧预检使用现场确认的 T1 −140° 至 +1°、
 T2 −60° 至 +70°、T3/T4 ±30°。上机前核实实际装载的关节桥和 RT 都采用现场范围。在控制工具仓库根目录导出：
 
 ```bash
 s600_package='工控机_控制/src/ros2_shm_control'
-git diff --relative="$s600_package" efc5b20^ a12c8ec -- \
+git diff --relative="$s600_package" efc5b20^ -- \
   "$s600_package/CMakeLists.txt" "$s600_package/ros2_shm_bridge.cpp" \
   "$s600_package/ipc_protocol.hpp" "$s600_package/ipc_mapping.hpp" \
-  "$s600_package/right_arm_pdo.hpp" "$s600_package/msg/RightArmPdo.msg" \
+  "$s600_package/right_arm_pdo.hpp" "$s600_package/msg/RightArmPdo.msg" "$s600_package/msg/RobotCommand.msg" \
   "$s600_package/robot_rt_shm.cpp" "$s600_package/rt_shm_adapter.inc" > /tmp/dexbot2-s600.patch
 ```
 
@@ -239,7 +238,7 @@ ros2 run bindu_navigation airy_scan_bridge --config "$cfg/navigation_wheel_gen2_
 
 ### 双机现场验收
 
-- [ ] **配对构建和装载。** 在 `.114` 上用锁定的 Bindu 源码和配对 ROS 消息完成 Humble／ARM64 构建。核对 `.118` 实际加载的关节桥与 CSP RT 均包含 `a12c8ec`，关节桥启用 `arm_observation:=true`。锁定提交可通过包含该提交的 Git 仓库或离线源码交付取得。
+- [ ] **配对构建和装载。** 在 `.114` 上用锁定的 Bindu 源码和包含 `valid_until_ns` 的配对 ROS 消息完成 Humble／ARM64 构建。核对 `.118` 实际加载的关节桥与 CSP RT 均包含截止时间补丁并使用 ABI 4，关节桥启用 `arm_observation:=true`。
 - [ ] **路由与时钟。** 在 `.118` 和 `.114` 的 chrony 配置分别合入 [S600](deploy/chrony-s600.conf) 与 [Orin](deploy/chrony-orin.conf) 片段，放通到 `.118` 的 UDP 123。运动前用 `chronyc sources -v`、`chronyc tracking` 确认 `.114` 选中 `.118` 并记录偏差。时钟调整在使能前完成。
 - [ ] **DDS 与回执。** 两机用相同 `ROS_DOMAIN_ID`、`RMW_IMPLEMENTATION=rmw_fastrtps_cpp` 和各自的 `FASTRTPS_DEFAULT_PROFILES_FILE`，选择 [Orin XML](deploy/fastdds-orin.xml) 或 [S600 XML](deploy/fastdds-s600.xml)。核对有线地址和双向 DDS UDP 可达，启动前清除仅本机发现的限定。两份模板都包含本机与对端的单播地址，供同机 PICO 和跨机桥发现。高频 `RobotCommand`（深度 1）、`joint_states` 和右臂 PDO 使用 Best Effort，`shm_status` 回执与 Lease／提交／停止服务使用 Reliable。现场关联 `upstream_stamp_ns`、`upstream_sample`、`accepted`、`csp_reference` 与实测，单独记录实体停稳。
 - [ ] **先空载核验断流。** S600 本地 **200 ms** 超时或关节桥先写 `enable=0` 会结束上游会话。默认双臂仍处于 CSP 使能，并退回以每周期 `q_meas` 更新目标的重力补偿浮动。没有阻尼锁定，带载时会随外力位移。TiHu 躯干和颈部锁住断流瞬间的实测位置，手部撤销动作后回待机。现场确认是否实际传入 `--stop-on-command-loss`（协调停机），先空载确认行为与停稳，再验证重新接管以新鲜实测建锚。

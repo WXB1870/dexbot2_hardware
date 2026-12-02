@@ -35,6 +35,12 @@ from .tracer import Dexbot2Tracer
 class Dexbot2Executor(StreamingExecutor):
     sampled_stream = True
 
+    def _submit(self, motion, now):
+        receipt = super()._submit(motion, now)
+        if self.io.pending_base is not None and self.io.pending_base[1] is not self.active:
+            self.io.pending_base = None
+        return receipt
+
     def initial_reference(self, names, switch):
         if self.path is not None or self.held_references:
             return super().initial_reference(names, switch)
@@ -112,7 +118,7 @@ class Dexbot2Execution:
 
     def _current(self, session, source, observed, valid_until, now, monotonic_now):
         return (session == self.active_epoch and self.mode == source and
-                self.last_observed < observed <= now <= valid_until and
+                self.last_observed < observed <= now < valid_until and
                 not self.expired(monotonic_now))
 
     def submit_teleop(self, session, target, observed, valid_until, now, monotonic_now):
@@ -264,13 +270,17 @@ class Dexbot2Node(Node):
     def _publish_target(self, reference):
         self._publish(self.device.encode(reference))
 
-    def _publish(self, positions, *, arm_mode=0, kp=None, hand_action=(0, 0)):
+    def _publish(self, positions, *, arm_mode=0, kp=None, hand_action=(0, 0), valid_until=None):
         if self.count_publishers(self.command_topic) != 1 or self.command_pub.get_subscription_count() == 0:
             raise RuntimeError('DEXBOT2_COMMAND_GRAPH_CHANGED')
         now_ns = self.get_clock().now().nanoseconds
         if now_ns <= self.last_stamp_ns:
             raise RuntimeError('DEXBOT2_COMMAND_CLOCK')
         msg = self.command_type()
+        if valid_until is not None:
+            msg.valid_until_ns = math.floor(valid_until * 1e9)
+            if now_ns >= msg.valid_until_ns:
+                raise RuntimeError('DEXBOT2_COMMAND_EXPIRED')
         msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(now_ns, 1_000_000_000)
         msg.name = list(self.device.mapping.channels)
         msg.position = list(positions)
@@ -348,6 +358,7 @@ class Dexbot2Real(Dexbot2Node):
         super().__init__('real', limit_mpc_position=self._limit_mpc_position)
         self.command_claim = None
         self.pending_base = None
+        self.release_after_stop = False
         self.base_ack_stamp_ns = 0
         readonly = ParameterDescriptor(read_only=True)
         self.ready_timeout = self.declare_parameter('source_ready_timeout_s', 10., descriptor=readonly).value
@@ -356,6 +367,8 @@ class Dexbot2Real(Dexbot2Node):
             raise ValueError('DEXBOT2_INVALID_CONTROL_TIMEOUT')
         self.ready_deadline = 0.
         self.enabled = self.declare_parameter('command_enabled', False, descriptor=readonly).value
+        if self.enabled and 'valid_until_ns' not in self.command_type.get_fields_and_field_types():
+            raise ValueError('DEXBOT2_REQUIRES_PAIRED_COMMAND_DEADLINE_MESSAGE')
         gains = self.declare_parameter('arm_kp_raw', [0], descriptor=readonly).value
         if self.enabled and (len(gains) != 14 or any(not 1 <= gain <= 300 for gain in gains)):
             raise ValueError('DEXBOT2_REAL_CONFIGURE_14_DRIVE_CSP_GAINS')
@@ -461,6 +474,9 @@ class Dexbot2Real(Dexbot2Node):
             self._abort('DEXBOT2_RT_CSP_LOST')
             return
         pending = self.pending_base
+        if pending is not None and pending[1] is not self.engine.stream_state.active:
+            self.pending_base = None
+            return
         if pending is None or sample is None or not sample.acknowledges(pending[0]):
             return
 
@@ -483,6 +499,12 @@ class Dexbot2Real(Dexbot2Node):
             return
         self.base_ack_stamp_ns = mark
         self.pending_base = None
+        self.engine.applied = motion
+        if self.mpc is not None and self.mpc.submitted_reference is not None:
+            submitted, reference_stamp = self.mpc.submitted_reference
+            if submitted is motion:
+                self.mpc.mark_applied_reference(reference_stamp, now)
+                self.mpc.submitted_reference = None
 
     def _snapshot(self, now, monotonic_now):
         sample = self.observer.latest(monotonic_now)
@@ -541,7 +563,7 @@ class Dexbot2Real(Dexbot2Node):
             return reply
         if ((request.operation, request.side) != ('open', 'right') or
                 not 0. < request.valid_for <= .4 or not self.hand_request_after < stamp <= now or
-                now - stamp > request.valid_for):
+                now >= stamp + request.valid_for):
             reply.code = 'DEXBOT2_RIGHT_HAND_STALE_REQUEST'
             return reply
         base = self.base
@@ -549,7 +571,8 @@ class Dexbot2Real(Dexbot2Node):
             if self.requested != 'right_hand' or (base is not None and (
                     base.phase not in ('idle', 'stopped') or not base.still(base.latest(now)))):
                 raise ValueError('DEXBOT2_RIGHT_HAND_REQUIRES_IDLE_CSP_HOLD')
-            self.real_session.open_right_hand(self.observer.latest(time.monotonic()))
+            self.real_session.open_right_hand(self.observer.latest(time.monotonic()),
+                                              valid_until=min(stamp + request.valid_for, self.engine.expires))
         except ValueError as exc:
             reply.code = str(exc)
         except (OSError, RuntimeError) as exc:
@@ -654,7 +677,15 @@ class Dexbot2Real(Dexbot2Node):
         now = self._now()
         if mode not in ('cancel', 'release'):
             self._acquire(mode, (), now)
-        elif mode == 'release' or self.real_session.hand_pending:
+        elif mode == 'release':
+            if self.engine.lease_id or self.engine.stopping:
+                self.release_after_stop = True
+                if not self.engine.stopping:
+                    self.engine.halt(now)
+            else:
+                mono = time.monotonic()
+                self.real_session.request_stop(self.observer.latest(mono), mono, release=True)
+        elif self.real_session.hand_pending:
             self.real_session.requested_release = True
             if self.engine.stopping:
                 return
@@ -691,9 +722,11 @@ class Dexbot2Real(Dexbot2Node):
         arm = {'holding': 'confirmed', 'idle': 'unconfirmed', 'fault': 'unconfirmed'}.get(
             self.real_session.phase, 'stopping')
         states = {'joints': arm}
-        if self.base is not None:
-            states['base'] = {'idle': 'confirmed', 'stopped': 'confirmed',
-                              'unconfirmed': 'unconfirmed'}.get(self.base.phase, 'stopping')
+        if self.base is not None and self.base.phase != 'idle':
+            if self.base.phase == 'stopped':
+                states['base'] = 'confirmed' if self.base.confirmed_rest(self._now()) else 'unknown'
+            else:
+                states['base'] = 'unconfirmed' if self.base.phase == 'unconfirmed' else 'stopping'
         return states
 
     def read_feedback(self, now, dt):
@@ -745,6 +778,7 @@ class Dexbot2Real(Dexbot2Node):
         self.real_session.check_target(target, self.observer.sample)
         deadline = min(expires, now + self.rt_ack_timeout)
         self.pending_base = self._publish_target(target), motion, deadline
+        return False  # The combined write completes in the matching RT callback.
 
     def _require_rt_ack(self, sample, now):
         if (sample is None or sample.identity != self.real_session.identity or
@@ -760,10 +794,10 @@ class Dexbot2Real(Dexbot2Node):
         if self.pending_base is not None and now >= self.pending_base[2]:
             raise ValueError('DEXBOT2_RT_ACCEPTANCE_TIMEOUT')
 
-    def _send(self, positions, arm_mode, hand_action):
+    def _send(self, positions, arm_mode, hand_action, *, valid_until=None):
         return super()._publish(positions, arm_mode=arm_mode,
                                 kp=self.gains if arm_mode == Dexbot2RealSession.CSP else None,
-                                hand_action=hand_action)
+                                hand_action=hand_action, valid_until=valid_until)
 
     def _drop_publisher(self):
         try:
@@ -775,13 +809,16 @@ class Dexbot2Real(Dexbot2Node):
             self.real_session.interrupt_hand()
 
     def _publish_target(self, reference):
-        return self.real_session.publish_target(reference)
+        motion = self.engine.stream_state.active
+        deadline = min(motion.stamp + motion.valid_for, self.engine.stream_state.expires) if motion is not None else None
+        return self.real_session.publish_target(reference, valid_until=deadline)
 
     def _limit_mpc_position(self, name, position):
         return self.real_session.limit_mpc_position(name, position, self.observer.sample)
 
     def _abort(self, reason):
         now, mono = self._now(), time.monotonic()
+        self.release_after_stop = False
         if reason == 'DEXBOT2_TRACER_FEEDBACK_LOST' and self.engine.lease_id:
             self.engine.halt(now, reason)
             self.reason = reason
@@ -895,6 +932,10 @@ class Dexbot2Real(Dexbot2Node):
                     raise ValueError('DEXBOT2_FIXED_BASE_MOVED')
             self._advance_source(feedback, now, monotonic_now)
         self.engine.tick(now)
+        if self.release_after_stop and not self.engine.stopping:
+            self.release_after_stop = False
+            self.real_session.request_stop(feedback, monotonic_now, release=True)
+            self.phase = self.real_session.phase
         if self.mpc is not None and self.mpc.submitted_reference is not None:
             motion, reference_stamp = self.mpc.submitted_reference
             if motion is self.engine.stream_state.applied:
@@ -904,7 +945,11 @@ class Dexbot2Real(Dexbot2Node):
 
     def _device_report(self):
         report = {'base_phase': self.base.phase} if self.base is not None else {}
-        report.update(lease_active=bool(self.engine.lease_id), revision=self.engine.revision, stop=self.stop_status())
+        stop = self.stop_status()
+        if self.base is not None:
+            stop.setdefault('base', 'unknown')  # This outlet has never commanded the idle base.
+        report.update(lease_active=bool(self.engine.lease_id), revision=self.engine.revision, stop=stop,
+                      rt_release_confirmed=self.real_session.release_confirmed)
         sample = self.observer.latest(time.monotonic())
         report['rt_accepted_stamp_ns'] = sample.accepted_stamp_ns if sample is not None else 0
         report['base_rt_accepted_stamp_ns'] = self.base_ack_stamp_ns
