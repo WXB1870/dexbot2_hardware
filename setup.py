@@ -8,9 +8,9 @@ setup(
     packages=[PACKAGE],
     data_files=[
         ('share/ament_index/resource_index/packages', [f'resource/{PACKAGE}']),
-        (f'share/{PACKAGE}', ['package.xml', 'README.md']),
+        (f'share/{PACKAGE}', ['package.xml', 'README.md', '运行与验证.md', 'dependencies.repos']),
         *((f'share/{PACKAGE}/{directory}', sorted(str(path) for path in Path(directory).iterdir()))
-          for directory in ('config', 'urdf')),
+          for directory in ('config', 'urdf', 'deploy')),
     ],
     install_requires=['setuptools'],
     tests_require=['pytest'],
