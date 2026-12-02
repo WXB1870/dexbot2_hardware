@@ -359,7 +359,6 @@ class Dexbot2Real(Dexbot2Node):
         self.command_claim = None
         self.pending_base = self.pending_joint_receipt = self.last_receipt_motion = None
         self.base_ack_stamp_ns = 0
-        self.base_feedback_stamp = None
         readonly = ParameterDescriptor(read_only=True)
         self.ready_timeout = self.declare_parameter('source_ready_timeout_s', 10., descriptor=readonly).value
         self.rt_ack_timeout = self.declare_parameter('rt_ack_timeout_s', .1, descriptor=readonly).value
@@ -404,7 +403,7 @@ class Dexbot2Real(Dexbot2Node):
         self.last_feedback = Feedback(0., {}, 0., 0., (0., 0.), simulated=False)
         self.group_feedback, self.stop_failures = True, ()
         profile = self.robot.profile
-        if mobile:
+        if mobile and self.enabled:
             profile = replace(profile, capabilities=(*profile.capabilities, 'base_velocity'),
                               base_limits={'linear_velocity': self.base.wheel_cap,
                                            'angular_velocity': 2 * self.base.wheel_cap / self.base.track})
@@ -439,7 +438,7 @@ class Dexbot2Real(Dexbot2Node):
         task = str(self.robot.path.parent / task_file)
         self.mpc_tasks = {'mpc': self.declare_parameter('mpc_task', task, descriptor=readonly).value}
         self.reference_topic = self.declare_parameter('mpc_reference_topic', '', descriptor=readonly).value
-        if needs_reference and not self.reference_topic:
+        if self.enabled and needs_reference and not self.reference_topic:
             raise ValueError('DEXBOT2_REQUIRES_ONLINE_MPC_REFERENCE')
         if self.reference_topic:
             self.create_subscription(MultiDOFJointTrajectory, self.reference_topic,
@@ -782,13 +781,19 @@ class Dexbot2Real(Dexbot2Node):
             return self.last_feedback
         mobile = 'base' in state.groups
         base = self.base.latest(now) if self.base and mobile else None
-        self.base_feedback_stamp = min(base.stamp, base.can_stamp) if base else None
         if state.active is not None and mobile and base is None:
             raise ValueError('DEXBOT2_TRACER_FEEDBACK_LOST')
-        self.last_feedback = Feedback(sample.measured_at, sample.positions, base.pose[0] if base else 0.,
-                                      base.pose[2] if base else 0., base.velocity if base else (0., 0.),
-                                      simulated=False, base_y=base.pose[1] if base else 0., joint_velocities=sample.velocities)
+        self.last_feedback = self._feedback(sample, base)
         return self.last_feedback
+
+    @staticmethod
+    def _feedback(sample, base):
+        positions = sample.observed_positions if sample is not None else None
+        x, y, yaw = base.pose if base else (0., 0., 0.)
+        stamp = min(base.stamp, base.can_stamp) if base else 0.
+        return Feedback(sample.measured_at if positions else stamp, positions or {}, x, yaw,
+                        base.velocity if base else (0., 0.), simulated=False, base_y=y,
+                        joint_velocities=sample.velocities if positions else {})
 
     def check_target(self, target, velocity):
         try:
@@ -986,19 +991,24 @@ class Dexbot2Real(Dexbot2Node):
         while self.engine.events:
             event = self.last_event = self.engine.events.popleft()
             self._event(event.stamp, event.state, event.code, event)
-        fb = self.engine.feedback
+        sample = self.observer.latest(time.monotonic())
+        try:
+            base = self.base.latest(now) if self.base else None
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.get_logger().warning(f'Tracer observation unavailable: {exc}', throttle_duration_sec=1.)
+            base = None
+        fb = self._feedback(sample, base)
         stamps = {group: fb.stamp for group, names in self.engine.profile.groups.items()
                   if all(n in fb.positions for n in names)}
-        if self.base_feedback_stamp is not None:
-            stamps['base'] = self.base_feedback_stamp
+        if base is not None:
+            stamps['base'] = min(base.stamp, base.can_stamp)
         reference = self.engine.reference
         positions = dict(zip(self.engine.reference_names, reference.q)) if reference is not None else {}
         state = execution_state(self.engine, now, self.instance_id, 'dexbot2', self.last_event,
-                                source_stamps=stamps, reference=positions)
+                                source_stamps=stamps, reference=positions, feedback=fb)
         self.execution_state_pub.publish(state)
         report = {'base_phase': self.base.phase} if self.base is not None else {}
         report.update(lease_active=bool(self.engine.lease_id), revision=self.engine.revision, stop=self.stop_status())
-        sample = self.observer.latest(time.monotonic())
         report['rt_accepted_stamp_ns'] = sample.accepted_stamp_ns if sample is not None else 0
         report['base_rt_accepted_stamp_ns'] = self.base_ack_stamp_ns
         if self.nominal_base:

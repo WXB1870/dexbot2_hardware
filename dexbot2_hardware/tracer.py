@@ -77,8 +77,8 @@ class Dexbot2Tracer:
         self.track = parameter('tracer_track_m', 0.)
         self.wheel_cap = parameter('tracer_wheel_cap_m_s', 0.)
         self.cad_yaw = parameter('tracer_cad_yaw_rad', math.pi / 2)
-        if (not all(math.isfinite(x) and x > 0 for x in (self.track, self.wheel_cap)) or
-                not math.isfinite(self.cad_yaw)):
+        if node.enabled and (not all(math.isfinite(x) and x > 0 for x in (self.track, self.wheel_cap)) or
+                             not math.isfinite(self.cad_yaw)):
             raise ValueError('DEXBOT2_TRACER_REQUIRES_MEASURED_TRACK_AND_WHEEL_CAP')
         profile = node.robot.profile
         self.timeout = profile.max_tick_gap

@@ -164,9 +164,14 @@ class Dexbot2RtFeedback:
     hand_pose: bool
     right_hand: tuple[int, int, int] | None
     measured: dict | None
-    positions: dict | None
+    observed_positions: dict | None
     reference: dict | None
     velocities: dict = field(default_factory=dict)
+
+    @property
+    def positions(self):
+        """Control uses positions only with an admissible full wire frame."""
+        return self.observed_positions if self.measured is not None else None
 
     def acknowledges(self, stamp_ns):
         return 0 < stamp_ns <= self.accepted_stamp_ns
@@ -226,15 +231,22 @@ class Dexbot2RtObserver:
         measured = positions = reference = drive_csp_kp = None
         csp_mask = 0
         total_age = rt_age_ns * 1e-9 + max(age, 0.)
-        if self.device.gate.status_healthy and status.hand_reset:
+        control_ready = self.device.gate.status_healthy and status.hand_reset
+        # The paired bridge emits q48 only for a coherent, measured frame.
+        if control_ready or (fields.get('alive') == '1' and fields.get('ready') == '1' and 'q48' in fields):
             if not 0 <= total_age <= self.age_limit:
                 raise ValueError('DEXBOT2_RT_OBSERVATION_STALE')
             q = tuple(map(float, fields['q48'].split(',')))
-            r = tuple(map(float, fields['csp_reference'].split(',')))
-            if len(q) != len(self.device.mapping.channels) or len(r) != 14:
+            if len(q) != len(self.device.mapping.channels):
                 raise ValueError('DEXBOT2_RT_OBSERVATION_LAYOUT')
-            measured = dict(zip(self.device.mapping.channels, q))
-            positions = self.device.model_positions(measured)
+            raw = dict(zip(self.device.mapping.channels, q))
+            positions = self.device.model_positions(raw)
+            if control_ready:
+                measured = raw
+        if control_ready:
+            r = tuple(map(float, fields['csp_reference'].split(',')))
+            if len(r) != 14:
+                raise ValueError('DEXBOT2_RT_OBSERVATION_LAYOUT')
             reference = {n: (r[i]-offset)/scale for n, (i, scale, offset) in self.arm_layout.items()}
             if not all(math.isfinite(v) for v in reference.values()):
                 raise ValueError('DEXBOT2_RT_REFERENCE_INVALID')
@@ -251,8 +263,8 @@ class Dexbot2RtObserver:
         right_hand = (tuple(int(fields['hand_r_' + key]) for key in ('action', 'phase', 'result'))
                       if 'hand_r_action' in fields else None)
         dt = (rt_ns - previous.rt_ns) * 1e-9 if previous is not None else 0.
-        velocities = ({n: (p - previous.positions[n]) / dt for n, p in positions.items()}
-                      if 0. < dt <= self.age_limit and positions and previous.positions else {})
+        velocities = ({n: (p - previous.observed_positions[n]) / dt for n, p in positions.items()}
+                      if 0. < dt <= self.age_limit and positions and previous.observed_positions else {})
         self.sample = Dexbot2RtFeedback(bridge_ns * 1e-9, (bridge_ns - rt_age_ns) * 1e-9,
                                        rt_ns, identity, upstream_stamp_ns, accepted_stamp_ns,
                                        csp_mask, drive_csp_kp, status, fields['hand_pose'] == '1',

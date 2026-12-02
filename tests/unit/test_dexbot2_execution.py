@@ -24,6 +24,64 @@ STATUS = ('alive=1 ready=1 error=0 hand_held_mask=0 hand_reset=1 sim_restart=1 '
 
 
 class PublicExecutionTests(unittest.TestCase):
+    def test_readonly_feedback_is_independent_of_lease_and_hand_reset(self):
+        import rclpy
+        from bindu_runtime.common import seconds
+        from dexbot2_hardware.tracer import TracerOdometry
+
+        rclpy.init(args=['--ros-args', '-p', 'tracer_enabled:=true'])
+        self.addCleanup(rclpy.shutdown)
+        can = Mock()
+        with patch.dict(os.environ, BINDU_EXECUTION_ONLY='1'):
+            host = Dexbot2Real(tracer_factory=lambda node: Dexbot2Tracer(node, can_feedback_factory=lambda _: can))
+        self.addCleanup(host.destroy_node)
+        start_ns = host.get_clock().now().nanoseconds - 20_000_000
+        base = TracerOdometry(start_ns * 1e-9, (1., 2., .1), (.25, -.1), start_ns * 1e-9 - .01)
+        host.base.odometry.append(base)
+        can.latest.return_value = base.can_stamp, base.velocity
+        status = STATUS.replace('hand_reset=1', 'hand_reset=0').replace('state=3', 'state=1').replace(
+            'write_enable=1', 'write_enable=0')
+
+        with patch.object(host, 'execution_state_pub') as publisher:
+            def read_state():
+                host._device_report()
+                return publisher.publish.call_args.args[0]
+
+            state = read_state()
+            self.assertEqual(list(state.feedback_sources), ['base'])
+            self.assertAlmostEqual(seconds(state.source_stamps[0]), base.can_stamp, places=5)
+            self.assertEqual((state.base_x, state.base_y, state.base_velocity.linear.x), (1., 2., .25))
+            self.assertIn('left_arm', state.missing_feedback_groups)
+            self.assertFalse(state.joints.position)
+
+            for i, angle in enumerate((.1, .12)):
+                ns = start_ns + i * 20_000_000
+                q48 = ','.join([str(angle)] + ['0'] * 47)
+                host.observer.observe(f'{status} arm_observation=1 rt_session=1 writer=2 rt_ns={ns} '
+                                      f'bridge_ns={ns} rt_age_ns=0 upstream_stamp_ns=0 hand_pose=1 q48={q48}',
+                                      ns, time.monotonic())
+                state = read_state()
+                self.assertAlmostEqual(state.joints.position[state.joints.name.index('left_joint1')], angle)
+                self.assertIn('base', state.feedback_sources)
+                self.assertAlmostEqual(seconds(state.feedback_stamp), ns * 1e-9, places=5)
+                if i == 0:
+                    self.assertFalse(state.joints.velocity)
+            self.assertAlmostEqual(state.joints.velocity[state.joints.name.index('left_joint1')], 1.)
+            self.assertFalse(state.lease_active)
+            self.assertIsNone(host.command_pub)
+            with self.assertRaisesRegex(ValueError, 'PREPARE_REQUIRES_CLEAN_DISARMED'):
+                host.real_session.prepare(host.observer.sample, time.monotonic())
+            can.latest.return_value = None
+            state = read_state()
+            self.assertIn('left_arm', state.feedback_sources)
+            self.assertNotIn('base', state.feedback_sources)
+
+        writable = rclpy.create_node('writable_tracer_configuration')
+        self.addCleanup(writable.destroy_node)
+        writable.enabled = True
+        with self.assertRaisesRegex(ValueError, 'REQUIRES_MEASURED_TRACK_AND_WHEEL_CAP'):
+            Dexbot2Tracer(writable, can_feedback_factory=lambda _: can)
+
     def test_timed_trajectory_round_trips_with_derivatives_and_revision(self):
         from bindu_contracts.contracts import Motion
         from bindu_runtime.execution_protocol import decode_motion, encode_motion
