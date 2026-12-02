@@ -103,6 +103,10 @@ class Dexbot2Feedback:
     positions: dict
     status: Dexbot2Status
 
+    @property
+    def measured_at(self):
+        return self.stamp  # The simulator stamps the joint observation itself.
+
 
 class Dexbot2Device:
     """Capture held channels and encode arm or arm-and-waist targets."""
@@ -297,6 +301,7 @@ class Dexbot2RealSession:
         self.history = deque()
         self.phase, self.identity = 'idle', None
         self.requested_release = False
+        self.release_confirmed = False
         self.deadline = self.mark = self.stop_rt_ns = 0
         self.hold = self.last_target = None
         if right_hand_release and (len(right_hand_release) != 15 or any(
@@ -306,12 +311,13 @@ class Dexbot2RealSession:
         self.right_hand_release = tuple(right_hand_release)
         self.hand_action = self.hand_mark = 0
         self.hand_outcome = None
+        self.hand_valid_until = None
 
     @property
     def hand_pending(self):
         return self.hand_outcome == 'sent'
 
-    def open_right_hand(self, sample):
+    def open_right_hand(self, sample, *, valid_until=None):
         if not self.right_hand_release or self.phase != 'holding' or self.hand_pending:
             raise ValueError('DEXBOT2_RIGHT_HAND_REQUIRES_IDLE_CSP_HOLD')
         sample = self._bound_sample(sample)
@@ -321,6 +327,7 @@ class Dexbot2RealSession:
             raise ValueError('DEXBOT2_RIGHT_HAND_NOT_IN_STANDBY')
         self.hand_action += 1
         self.hand_outcome = 'sent'
+        self.hand_valid_until = valid_until
         self.hand_mark = self._write(self.hold, self.CSP)
 
     def _observe_hand(self, sample):
@@ -328,6 +335,7 @@ class Dexbot2RealSession:
             return
         if sample.right_hand is None or sample.right_hand[0] != self.hand_action:
             raise ValueError('DEXBOT2_RIGHT_HAND_ACTION_NOT_ACKNOWLEDGED')
+        self.hand_valid_until = None  # This one-shot ID has now reached RT.
         _, phase, result = sample.right_hand
         if phase == self.HAND_DONE:
             self.hand_outcome = {1: 'reached', 2: 'stopped_short', 3: 'timeout'}.get(result, 'failed')
@@ -349,8 +357,9 @@ class Dexbot2RealSession:
             raise ValueError('DEXBOT2_RT_CSP_FEEDBACK_REQUIRED')
         self._first_frame(sample)
         self.identity, self.requested_release, self.last_target = sample.identity, False, None
+        self.release_confirmed = False
         self.hand_action = self.hand_mark = 0
-        self.hand_outcome = None
+        self.hand_outcome = self.hand_valid_until = None
         self._enter('waiting_local_arm', mono, timeout=60.)  # SDK local-arm wait.
 
     def request_stop(self, sample, mono, *, release=False):
@@ -365,6 +374,7 @@ class Dexbot2RealSession:
             self._release(sample, mono)
 
     def _release(self, sample, mono):
+        self.release_confirmed = False
         self.stop_rt_ns = sample.rt_ns if sample is not None else 0
         self.drop()
         self._enter('releasing', mono)
@@ -401,9 +411,12 @@ class Dexbot2RealSession:
                 raise ValueError('DEXBOT2_RT_ARM_LIMIT:' + name)
         return self._send_target(target, mode)
 
-    def _send_target(self, target, mode):
+    def _send_target(self, target, mode, *, valid_until=None):
         hand = self.right_hand_release if self.hand_action else ()
-        stamp = self.send(self.device.encode(target, right_hand=hand), mode, (0, self.hand_action))
+        if self.hand_pending and self.hand_valid_until is not None:
+            valid_until = self.hand_valid_until if valid_until is None else min(self.hand_valid_until, valid_until)
+        args = self.device.encode(target, right_hand=hand), mode, (0, self.hand_action)
+        stamp = self.send(*args) if valid_until is None else self.send(*args, valid_until=valid_until)
         if mode == self.CSP:
             self.last_target = target
         return stamp
@@ -458,8 +471,8 @@ class Dexbot2RealSession:
             raise ValueError('DEXBOT2_RT_WAIST_REFERENCE_LOST')
         self._check_lead(target, sample, 'DEXBOT2_RT_TARGET_LEAD')
 
-    def publish_target(self, target):
-        return self._send_target(target, self.CSP)
+    def publish_target(self, target, *, valid_until=None):
+        return self._send_target(target, self.CSP, valid_until=valid_until)
 
     def step(self, sample, mono):
         phase = self.phase
@@ -468,9 +481,12 @@ class Dexbot2RealSession:
         if phase not in ('holding', 'active') and mono > self.deadline:
             raise ValueError('DEXBOT2_RT_' + phase.upper() + '_TIMEOUT')
         if phase == 'releasing':
-            if sample is not None and (sample.identity != self.identity or sample.rt_ns > self.stop_rt_ns):
+            if sample is not None and sample.identity != self.identity:
+                self.phase = 'fault'
+            elif sample is not None and sample.rt_ns > self.stop_rt_ns:
                 state = sample.status.state
                 if state == self.DISARMED and not sample.status.write_enable:
+                    self.release_confirmed = True
                     self.phase, self.identity = 'idle', None
                 elif state in (self.FAULT, self.STOPPED):
                     self.phase = 'fault'
