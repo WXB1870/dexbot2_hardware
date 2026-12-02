@@ -121,6 +121,7 @@ class PublicExecutionTests(unittest.TestCase):
         self.assertEqual(host.local_sources, ())
 
     def test_same_ros_client_on_bindu_and_dexbot2(self):
+        from dataclasses import replace
         import rclpy
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
@@ -182,6 +183,10 @@ class PublicExecutionTests(unittest.TestCase):
                     if mode == 'real':
                         until(lambda: any(e.code == 'S600_RT_STREAM_ACK' and e.command_id == motion.command_id
                                           and e.observation_id == 'obs' for e in events))
+                    foreign = replace(motion, command_id='foreign', lease_id='other')
+                    rejected = call(client.submit, SubmitMotion.Request(command=encode_motion(foreign)))
+                    self.assertEqual((rejected.accepted, rejected.code), (False, 'INVALID_LEASE'))
+                    self.assertEqual(host.engine.lease_id, grant.lease_id)
                     stop = ControlExecution.Request(operation='stop', lease_id=grant.lease_id, epoch=grant.epoch)
                     result = call(client.control, stop)
                     self.assertEqual((result.ok, result.code), (True, 'STOP_REQUESTED'))
@@ -189,7 +194,9 @@ class PublicExecutionTests(unittest.TestCase):
                     if client.state.lease_active:
                         self.assertTrue(call(client.leases, Lease.Request(operation='release',
                             lease_id=grant.lease_id, epoch=grant.epoch)).ok)
+                    self.assertEqual(call(client.submit, request), first)
                     self.assertFalse(call(client.control, stop).ok)
+                    self.assertEqual(accepted, [request.command])
                 finally:
                     executor.shutdown()
                     source.destroy_node()
@@ -457,7 +464,8 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         from bindu_runtime.execution_protocol import decode_motion
         groups = ('left_arm', 'right_arm')
         engine = SimpleNamespace(lease_id='lease', epoch=2, owner='teleop', profile=self.robot.profile,
-                                 stream_state=SimpleNamespace(groups=groups), submit=Mock())
+                                 revision=2, stream_state=SimpleNamespace(groups=groups),
+                                 submit=Mock(return_value=(3, 1.0625)))
         outlet = SimpleNamespace(engine=engine, accepted_pub=Mock())
         self.execution.engine = engine
         self.execution.submit_motion = lambda m, now: Dexbot2Real._submit_motion(outlet, m, now)

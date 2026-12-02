@@ -690,12 +690,9 @@ class Dexbot2Real(Dexbot2Node):
         return reply
 
     def _accept(self, msg):
-        motion = decode_motion(msg)
-        now = self._now()
-        receipt = self.engine.submission(motion, now)
-        if receipt is not None:
-            return receipt
-        self.engine.check_lease(motion.lease_id, motion.epoch, now)
+        return self._submit_motion(decode_motion(msg), self._now(), msg)
+
+    def _check_external_ready(self, motion, now):
         if self.requested != 'external' or self.phase != 'active':
             raise Rejected('SOURCE_NOT_READY')
         if motion.resource_groups != self.engine.stream_state.groups:
@@ -708,11 +705,13 @@ class Dexbot2Real(Dexbot2Node):
         except ValueError as exc:
             self.engine.halt(now, str(exc))
             raise Rejected(str(exc)) from exc
-        return self._submit_motion(motion, now, msg)
 
     def _submit_motion(self, motion, now, msg=None):
-        receipt = self.engine.submit(motion, now)
-        self.accepted_pub.publish(encode_motion(motion) if msg is None else msg)
+        previous_revision = self.engine.revision
+        check_ready = self._check_external_ready if msg is not None else None
+        receipt = self.engine.submit(motion, now, check_ready=check_ready)
+        if receipt[0] > previous_revision:
+            self.accepted_pub.publish(encode_motion(motion) if msg is None else msg)
         return receipt
 
     def _control(self, request, reply):
