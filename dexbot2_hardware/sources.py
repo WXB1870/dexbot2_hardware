@@ -9,18 +9,17 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import xml.etree.ElementTree as ET
 
-from bindu_kinematics.worker import KinematicsWorker
-from bindu_teleoperation.session import TeleopSession
-
 
 class Dexbot2Teleop:
     def __init__(self, configs):
+        from bindu_kinematics.worker import KinematicsWorker
         self.configs = configs
         self.workers = {side: KinematicsWorker(cfg['kinematics']) for side, cfg in configs.items()}
         self.frames = {}
         self.reset()
 
     def reset(self):
+        from bindu_teleoperation.session import TeleopSession
         self.sessions = {side: TeleopSession(cfg, cfg['kinematics']['joint_names'])
                          for side, cfg in self.configs.items()}
         self.hold = {}
@@ -216,7 +215,7 @@ class Dexbot2Mpc:
         import pinocchio as pin
 
         gated_motion = getattr(compliance, 'motion_reference', None)
-        joints = tuple(robot.active_joints)
+        joints = tuple(robot.profile.groups['left_arm']) + tuple(robot.profile.groups['right_arm'])
         passive = ()
         if waist:
             joints += tuple(robot.profile.groups['waist'])

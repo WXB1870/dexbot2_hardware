@@ -1,6 +1,26 @@
 # Dexbot-2 硬件适配
 
-Orin `.114` 使用 [dependencies.repos](dependencies.repos) 锁定的 Bindu 提交。S600 `.118` 配对控制补丁为 `a12c8ec`。每台设备只启动一个命令出口，PICO 与 OCS2 在该出口内选源。
+Orin `.114` 的源码依赖由 [dependencies.repos](dependencies.repos) 固定。S600 `.118` 配对控制补丁为 `a12c8ec`。每台设备只有一个命令出口，本地 PICO、OCS2 和独立 ROS 算法共用该出口的租约。
+
+### 新增算法或裁剪设备
+
+新增 VLA、规划或示教算法时，把节点放在自己的 ROS 包，通过 `execution/lease` 申请双臂资源，
+向 `execution/submit` 提交动作，订阅 `execution/state` 获取反馈。普通 `acquire` 的
+`owner` 是调用方标识，本地 PICO／OCS2 由各自的私有服务显式选择。新人可从
+[同一个 ROS 客户端接入两种执行后端的离线用例](tests/unit/test_dexbot2_execution.py) 开始。
+
+纯执行部署在构建和启动环境设置 `BINDU_EXECUTION_ONLY=1`，从包含两个仓库和配套 S600 消息的
+工作区运行 `colcon build --packages-up-to dexbot2_hardware`。此时本地源默认为空，双臂执行可单独运行。
+完整安装可用只读参数 `local_sources` 选择 `teleop`、`mpc` 或两者。
+`tracer_enabled` 默认关闭。启用底盘时按所选驱动安装依赖，`tracer_provider` 接受
+`包.模块:工厂`，工厂接收当前节点，返回实现 [Tracer 设备接口](dexbot2_hardware/tracer.py) 的适配器。
+
+每条本地或外部命令的首次接纳均发布到 `execution/accepted`。固定底盘双臂的
+`events` 中，`TARGET_APPLIED / S600_RT_STREAM_ACK` 表示 S600 的接纳序号已覆盖该命令的首个输出样本。
+移动联合命令还会在核对当前命令、租约和有效期后发送对应底盘速度。底盘自身的停车确认见
+`~/state.stop`。位置跟踪看 `execution/state.joints` 和反馈时间，关节速度由相邻 RT 位置样本差分，
+被动小腿角由躯干关节角推导。`execution/control` 支持 `stop`、`hold`，返回 `STOP_REQUESTED`
+后继续等同一命令的终态。旧版 `dexbot2_sim` 仍使用共享内存模拟器的本地选源路径。
 
 ### Dexbot-2 固定底盘模拟器
 
@@ -133,7 +153,7 @@ VLA 按输出格式接入现有入口：
 | 输出 | 使用的入口 |
 |---|---|
 | 实时绝对关节目标 | Lease 下的 `joint_target`，使用 `stream_target()`。带底盘速度则提交 `whole_body_target`，先等本帧 RT 回执再放行底盘。 |
-| 有时间偏移的关节动作块 | `finite_trajectory` 或 `joint_reference_segment`。保留点的时间和可选速度、加速度，分段续接携带 `~/state.revision`。关节动作块使用不含底盘的 Lease。 |
+| 有时间偏移的关节动作块 | 通过 `execution/submit` 提交 `finite_trajectory` 或 `joint_reference_segment`。保留点的时间和可选速度、加速度，分段续接携带 `execution/state.revision`。关节动作块使用不含底盘的 Lease。 |
 | 带时间戳的末端位姿 | 固定段使用 `mpc/fixed_reference`，移动段使用已配置的 `mpc_reference_topic`。关节输出使用 MPC 的跟踪路径。 |
 
 配置 `right_hand_release_rad` 后，任务可通过 `~/open_right_hand` 提交有限右手开合指令中的 open 动作。
@@ -142,7 +162,7 @@ VLA 按输出格式接入现有入口：
 `side="right"`、当前 `~/state` 的 `epoch`、请求时刻 `stamp` 和最长 0.4 秒 `valid_for`。
 有 Tracer 时还需完成上一轮停车确认并有新鲜静止反馈。
 
-开手前用 `execution/lease` 以 `owner=right_hand` 获得保持态租约，并在动作完成前续租。开手请求携带
+开手前用 `execution/lease` 的 `acquire_right_hand` 操作申请保持态租约，`owner` 填调用方名称，并在动作完成前续租。既有手部客户端的 `acquire`、`owner=right_hand`、空资源列表组合也可申请该租约。开手请求携带
 `lease_id` 和 `epoch`。服务成功表示 Orin 已发送。`~/state.right_hand` 记录动作号、结果和 RT 的 `[动作号, 阶段, 结果]`。
 任务以 `outcome="reached"` 确认 RT 到位并回到待机。动作执行中切换控制源会被拒绝。
 此时调用 `cancel` 或 `release` 释放整条 S600 RT 会话，由 RT 完成设备侧退出。新会话由现场重新接管。

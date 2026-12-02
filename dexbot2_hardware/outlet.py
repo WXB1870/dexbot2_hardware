@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 import time
+import uuid
 
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
@@ -14,22 +15,20 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
-from trajectory_msgs.msg import MultiDOFJointTrajectory
 
 from bindu_contracts.contracts import Feedback, Motion
 from bindu_contracts.resources import package_share
 from bindu_contracts.teleoperation import VRFrame
 from bindu_execution.executor import Rejected, StreamingExecutor
 from bindu_execution.interpolation import PreparedSegment, State
-from bindu_interfaces.msg import MotionCommand, VRInput
-from bindu_interfaces.srv import GripperControl, Lease, SubmitMotion
+from bindu_interfaces.msg import ExecutionState, MotionCommand, RuntimeEvent, VRInput
+from bindu_interfaces.srv import ControlExecution, GripperControl, Lease, SubmitMotion
 from bindu_runtime.common import EVENT_QOS, seconds, spin, stamp
-from bindu_runtime.execution_node import decode_motion
+from bindu_runtime.execution_protocol import decode_motion, encode_motion, execution_state
+from bindu_runtime.plugins import load_provider
 from bindu_runtime.robot_setup import RobotSetup
 
 from .device import Dexbot2Device, Dexbot2RealSession, Dexbot2RtObserver
-from .sources import Dexbot2Mpc, Dexbot2MpcReference, Dexbot2Teleop
-from .tracer import Dexbot2Tracer
 
 
 class Dexbot2Executor(StreamingExecutor):
@@ -70,9 +69,10 @@ class Dexbot2Executor(StreamingExecutor):
 class Dexbot2Execution:
     """Generate joint references from local sources and submit them to Bindu."""
 
-    def __init__(self, profile, publish, *, limit_mpc_position=None):
+    def __init__(self, profile, publish, *, limit_mpc_position=None, submit_motion=None):
         self.profile = profile
         self.publish = publish
+        self.submit_motion = submit_motion
         self.engine = None
         self.limit_mpc_position = limit_mpc_position
         self.arm_names = tuple(profile.groups['left_arm']) + tuple(profile.groups['right_arm'])
@@ -162,7 +162,7 @@ class Dexbot2Execution:
                             '', observed, valid_until - observed, names, tuple(reference[n] for n in names),
                             velocity=(0., 0.) if base_velocity is None else base_velocity,
                             schema_version=2, resource_groups=groups, runtime_mode='real')
-            engine.submit(motion, now)
+            self.submit_motion(motion, now)
         self.reference = reference
         self.last_observed = observed
         self.last_progress = monotonic_now
@@ -170,7 +170,7 @@ class Dexbot2Execution:
 
 
 class Dexbot2Node(Node):
-    def __init__(self, runtime_mode, *, limit_mpc_position=None):
+    def __init__(self, runtime_mode, *, limit_mpc_position=None, submit_motion=None):
         self.runtime_mode = runtime_mode
         super().__init__('dexbot2_' + ('real' if runtime_mode == 'real' else 'sim'))
         clock = self.get_parameter('use_sim_time')
@@ -184,20 +184,29 @@ class Dexbot2Node(Node):
         default_robot = share / 'config/robot_wheel_gen2.json'
         robot_config = self.declare_parameter('robot_config', str(default_robot),
                                               descriptor=ParameterDescriptor(read_only=True)).value
-        self.robot = RobotSetup.load(robot_config)
-        self.device = Dexbot2Device(self.robot.position_mapping,
-                                    self.robot.active_joints, self.robot.profile.groups.get('waist', ()))
+        defaults = [] if os.getenv('BINDU_EXECUTION_ONLY') == '1' else ['teleop', 'mpc']
+        sources = self.declare_parameter('local_sources', defaults, descriptor=ParameterDescriptor(
+            read_only=True, dynamic_typing=True)).value
+        if not isinstance(sources, (list, tuple)) or set(sources) - {'teleop', 'mpc'}:
+            raise ValueError('DEXBOT2_LOCAL_SOURCES')
+        self.local_sources = tuple(sources)
+        self.robot = RobotSetup.load(robot_config, load_teleop='teleop' in self.local_sources)
         self.execution = Dexbot2Execution(self.robot.profile, self._publish_target,
-                                          limit_mpc_position=limit_mpc_position)
+                                          limit_mpc_position=limit_mpc_position, submit_motion=submit_motion)
+        self.device = Dexbot2Device(self.robot.position_mapping, self.execution.arm_names,
+                                    self.robot.profile.groups.get('waist', ()))
         namespace = '/robot' if runtime_mode == 'real' else '/dexbot2_sim'
         self.command_topic = namespace + '/joint_position_command'
         self.status_topic = namespace + '/shm_status'
 
         self.create_subscription(String, self.status_topic, self._observe_status, 1)
-        self.create_subscription(VRInput, 'teleop/vr/input', self._on_frame, 5)
+        if 'teleop' in self.local_sources:
+            if not self.robot.single_arm_configs:
+                raise ValueError('DEXBOT2_TELEOP_CONFIG_REQUIRED')
+            self.create_subscription(VRInput, 'teleop/vr/input', self._on_frame, 5)
         state_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.state_pub = self.create_publisher(String, '~/state', state_qos)
-        for mode in ('teleop', 'mpc', 'cancel'):
+        for mode in (*self.local_sources, 'cancel'):
             self.create_service(Trigger, '~/' + mode, lambda request, reply, m=mode: self._select(m, reply))
 
         self.command_pub = self.teleop = self.mpc = None
@@ -240,6 +249,7 @@ class Dexbot2Node(Node):
     def _ready(self, now, feedback):
         if self.requested == 'teleop':
             if self.teleop is None:
+                from .sources import Dexbot2Teleop
                 self.teleop = Dexbot2Teleop(self.robot.single_arm_configs)
             self.teleop.frames = self.frames
             return self.teleop.ready(now)
@@ -344,11 +354,12 @@ class Dexbot2Node(Node):
 
 
 class Dexbot2Real(Dexbot2Node):
-    def __init__(self, compliance_factory=None, *, tracer_factory=Dexbot2Tracer):
-        super().__init__('real', limit_mpc_position=self._limit_mpc_position)
+    def __init__(self, compliance_factory=None, *, tracer_factory=None):
+        super().__init__('real', limit_mpc_position=self._limit_mpc_position, submit_motion=self._submit_motion)
         self.command_claim = None
-        self.pending_base = None
+        self.pending_base = self.pending_joint_receipt = self.last_receipt_motion = None
         self.base_ack_stamp_ns = 0
+        self.base_feedback_stamp = None
         readonly = ParameterDescriptor(read_only=True)
         self.ready_timeout = self.declare_parameter('source_ready_timeout_s', 10., descriptor=readonly).value
         self.rt_ack_timeout = self.declare_parameter('rt_ack_timeout_s', .1, descriptor=readonly).value
@@ -360,16 +371,67 @@ class Dexbot2Real(Dexbot2Node):
         if self.enabled and (len(gains) != 14 or any(not 1 <= gain <= 300 for gain in gains)):
             raise ValueError('DEXBOT2_REAL_CONFIGURE_14_DRIVE_CSP_GAINS')
         self.gains = [float(gain) for gain in gains]
+        mobile = self.declare_parameter('tracer_enabled', False, descriptor=readonly).value
+        self.nominal_base = False
+        self.waist_enabled = self.declare_parameter('tracer_waist_enabled', False, descriptor=readonly).value
+        if self.waist_enabled and not mobile:
+            raise ValueError('DEXBOT2_WAIST_MPC_REQUIRES_TRACER')
+        self.reference_topic = ''
+        self.mpc_model = None
+        self.mpc_reference = None
+        self.reference_after = self.mpc_selected_at = self.hand_request_after = 0.
+        mpc_enabled = 'mpc' in self.local_sources
+        self.observer = Dexbot2RtObserver(self.device)
+        hand_release = self.declare_parameter('right_hand_release_rad', [], descriptor=ParameterDescriptor(
+            read_only=True, dynamic_typing=True)).value
+        self.real_session = Dexbot2RealSession(
+            self.robot.profile, self.device, self.gains, self._send, self._drop_publisher,
+            right_hand_release=hand_release)
+        if compliance_factory is not None and not mpc_enabled:
+            raise ValueError('DEXBOT2_COMPLIANCE_REQUIRES_MPC')
+        if mpc_enabled:
+            self._configure_mpc(mobile, compliance_factory is not None or mobile, readonly)
+        self.base = None
+        if mobile:
+            provider = self.declare_parameter('tracer_provider', 'dexbot2_hardware.tracer:Dexbot2Tracer',
+                                              descriptor=readonly).value
+            self.base = tracer_factory(self) if tracer_factory else load_provider(provider, self)
+        self.compliance = compliance_factory(self) if compliance_factory is not None else None
+        if getattr(self.compliance, 'motion_reference', None) is not None and not (
+                self.nominal_base and self.waist_enabled):
+            raise ValueError('DEXBOT2_MPC_GATED_MOTION_REQUIRES_NOMINAL_BASE_AND_WAIST')
+        self.base_observation = None
+        self.last_feedback = Feedback(0., {}, 0., 0., (0., 0.), simulated=False)
+        self.group_feedback, self.stop_failures = True, ()
+        profile = self.robot.profile
+        if mobile:
+            profile = replace(profile, capabilities=(*profile.capabilities, 'base_velocity'),
+                              base_limits={'linear_velocity': self.base.wheel_cap,
+                                           'angular_velocity': 2 * self.base.wheel_cap / self.base.track})
+        self.engine = self.execution.engine = Dexbot2Executor(profile, self, runtime_mode='real')
+        self.instance_id = uuid.uuid4().hex
+        self.run_id = self.declare_parameter('run_id', 'manual', descriptor=readonly).value
+        self.last_event = None
+        self.execution_state_pub = self.create_publisher(ExecutionState, 'execution/state', 10)
+        self.event_pub = self.create_publisher(RuntimeEvent, 'events', EVENT_QOS)
+        self.create_service(ControlExecution, 'execution/control', self._control)
+        self.create_service(Lease, 'execution/lease', self._lease)
+        self.create_service(SubmitMotion, 'execution/submit', self._submit_service)
+        self.create_subscription(MotionCommand, 'execution/targets', self._stream, 8)
+        self.accepted_pub = self.create_publisher(MotionCommand, 'execution/accepted', EVENT_QOS)
+        self.create_service(Trigger, '~/prepare', self._prepare)
+        self.create_service(Trigger, '~/release', lambda request, reply: self._select('release', reply))
+        if hand_release:
+            self.create_service(GripperControl, '~/open_right_hand', self._open_right_hand)
+
+    def _configure_mpc(self, mobile, needs_reference, readonly):
+        from trajectory_msgs.msg import MultiDOFJointTrajectory
         self.displacement = self.declare_parameter(
             'right_wrist_displacement_m', [0., 0., 0.], descriptor=readonly).value
         if len(self.displacement) != 3 or not all(map(math.isfinite, self.displacement)):
             raise ValueError('DEXBOT2_MPC_WRIST_DISPLACEMENT')
         self.ocs2_bridge = self.declare_parameter('ocs2_bridge', '', descriptor=readonly).value
-        mobile = self.declare_parameter('tracer_enabled', False, descriptor=readonly).value
         self.nominal_base = self.declare_parameter('mpc_nominal_base', False, descriptor=readonly).value
-        self.waist_enabled = self.declare_parameter('tracer_waist_enabled', False, descriptor=readonly).value
-        if self.waist_enabled and not mobile:
-            raise ValueError('DEXBOT2_WAIST_MPC_REQUIRES_TRACER')
         if self.nominal_base and not mobile:
             raise ValueError('DEXBOT2_NOMINAL_BASE_REQUIRES_TRACER')
         task_file = 'mpc_tracer_waist.info' if self.waist_enabled else (
@@ -377,25 +439,11 @@ class Dexbot2Real(Dexbot2Node):
         task = str(self.robot.path.parent / task_file)
         self.mpc_tasks = {'mpc': self.declare_parameter('mpc_task', task, descriptor=readonly).value}
         self.reference_topic = self.declare_parameter('mpc_reference_topic', '', descriptor=readonly).value
-        self.mpc_reference = None
-        self.reference_after = self.mpc_selected_at = self.hand_request_after = 0.
+        if needs_reference and not self.reference_topic:
+            raise ValueError('DEXBOT2_REQUIRES_ONLINE_MPC_REFERENCE')
         if self.reference_topic:
             self.create_subscription(MultiDOFJointTrajectory, self.reference_topic,
                                      lambda msg: self._on_mpc_reference(msg, 'mpc'), 1)
-        self.observer = Dexbot2RtObserver(self.device)
-        hand_release = self.declare_parameter('right_hand_release_rad', [], descriptor=ParameterDescriptor(
-            read_only=True, dynamic_typing=True)).value
-        self.real_session = Dexbot2RealSession(
-            self.robot.profile, self.device, self.gains, self._send, self._drop_publisher,
-            right_hand_release=hand_release)
-        if (compliance_factory is not None or mobile) and not self.reference_topic:
-            raise ValueError('DEXBOT2_REQUIRES_ONLINE_MPC_REFERENCE')
-        self.base = tracer_factory(self) if mobile else None
-        self.compliance = compliance_factory(self) if compliance_factory is not None else None
-        if getattr(self.compliance, 'motion_reference', None) is not None and not (
-                self.nominal_base and self.waist_enabled):
-            raise ValueError('DEXBOT2_MPC_GATED_MOTION_REQUIRES_NOMINAL_BASE_AND_WAIST')
-        self.base_observation = None
         if mobile:
             fixed_task = str(self.robot.path.parent / 'mpc_fixed_base_sim.info')
             self.mpc_tasks['mpc_fixed'] = self.declare_parameter(
@@ -407,24 +455,9 @@ class Dexbot2Real(Dexbot2Node):
         self.mpc_configuration_errors = {mode: 'DEXBOT2_CONFIGURE_OCS2_BRIDGE_AND_TASK'
                                          for mode, task in self.mpc_tasks.items()
                                          if not bridge_available or not os.path.isfile(task)}
-        self.mpc_model = Dexbot2Mpc.warm_model(self.robot.urdf) if (
-            set(self.mpc_tasks) - self.mpc_configuration_errors.keys()) else None
-        self.last_feedback = Feedback(0., {}, 0., 0., (0., 0.), simulated=False)
-        self.group_feedback, self.stop_failures = True, ()
-        profile = self.robot.profile
-        if mobile:
-            profile = replace(profile, capabilities=(*profile.capabilities, 'base_velocity'),
-                              base_limits={'linear_velocity': self.base.wheel_cap,
-                                           'angular_velocity': 2 * self.base.wheel_cap / self.base.track})
-        self.engine = self.execution.engine = Dexbot2Executor(profile, self, runtime_mode='real')
-        self.create_service(Lease, 'execution/lease', self._lease)
-        self.create_service(SubmitMotion, 'execution/submit', self._submit_service)
-        self.create_subscription(MotionCommand, 'execution/targets', self._stream, 8)
-        self.accepted_pub = self.create_publisher(MotionCommand, 'execution/accepted', EVENT_QOS)
-        self.create_service(Trigger, '~/prepare', self._prepare)
-        self.create_service(Trigger, '~/release', lambda request, reply: self._select('release', reply))
-        if hand_release:
-            self.create_service(GripperControl, '~/open_right_hand', self._open_right_hand)
+        if set(self.mpc_tasks) - self.mpc_configuration_errors.keys():
+            from .sources import Dexbot2Mpc
+            self.mpc_model = Dexbot2Mpc.warm_model(self.robot.urdf)
 
     def _on_mpc_reference(self, msg, source):
         if self.requested != source:
@@ -438,6 +471,7 @@ class Dexbot2Real(Dexbot2Node):
             mobile = self.base is not None and source == 'mpc'
             frame = self.base.odom_frame if mobile else self.robot.base_frame
             planar = self.base.base_frame if mobile and self.nominal_base else None
+            from .sources import Dexbot2MpcReference
             self.mpc_reference = Dexbot2MpcReference.from_trajectory(stamp, msg, frame, planar_frame=planar)
         except ValueError as exc:
             self.mpc_reference = None
@@ -460,6 +494,14 @@ class Dexbot2Real(Dexbot2Node):
                 or sample.status.state != self.real_session.ACTIVE or sample.positions is None):
             self._abort('DEXBOT2_RT_CSP_LOST')
             return
+        joint = self.pending_joint_receipt
+        if joint is not None and sample is not None and sample.acknowledges(joint[0]):
+            self.pending_joint_receipt = None
+            motion = joint[1]
+            now = self._now()
+            if (motion is self.engine.active and self.engine.lease_id == motion.lease_id
+                    and now < min(self.engine.expires, motion.stamp + motion.valid_for)):
+                self._rt_receipt(motion, now)
         pending = self.pending_base
         if pending is None or sample is None or not sample.acknowledges(pending[0]):
             return
@@ -469,6 +511,9 @@ class Dexbot2Real(Dexbot2Node):
         mark, motion, deadline = pending
         try:
             self.real_session._check_csp(sample)
+            if motion is not self.engine.active:
+                self.pending_base = None
+                return
             if self.base.latest(self._now()) is None:
                 raise ValueError('DEXBOT2_TRACER_FEEDBACK_LOST')
             command = self.base.command(motion.base_velocity)
@@ -483,6 +528,22 @@ class Dexbot2Real(Dexbot2Node):
             return
         self.base_ack_stamp_ns = mark
         self.pending_base = None
+        self.engine.applied = motion
+        self._rt_receipt(motion, now)
+
+    def _rt_receipt(self, motion, now):
+        self.last_receipt_motion = motion
+        self._event(now, 'TARGET_APPLIED', 'S600_RT_STREAM_ACK', motion)
+        if self.mpc is not None and self.mpc.submitted_reference is not None:
+            submitted, reference_stamp = self.mpc.submitted_reference
+            if submitted is motion:
+                self.mpc.mark_applied_reference(reference_stamp, now)
+                self.mpc.submitted_reference = None
+
+    def _event(self, now, state, code, source):
+        self.event_pub.publish(RuntimeEvent(stamp=stamp(now), run_id=self.run_id, task_id=source.task_id,
+            command_id=source.command_id, observation_id=source.observation_id, component=self.get_name(),
+            state=state, code=code, simulated=False, runtime_mode=self.runtime_mode))
 
     def _snapshot(self, now, monotonic_now):
         sample = self.observer.latest(monotonic_now)
@@ -560,14 +621,13 @@ class Dexbot2Real(Dexbot2Node):
             reply.accepted, reply.code = True, 'DEXBOT2_RIGHT_HAND_SENT'
         return reply
 
-    def _acquire(self, owner, resources, now):
+    def _acquire(self, owner, resources, now, *, mode='external'):
         if self.engine.lease_id or self.engine.stopping:
             raise Rejected('BUSY')
         if self.real_session.phase != 'holding' or self.real_session.hand_pending:
             raise Rejected('DEXBOT2_SOURCE_REQUIRES_CSP_HOLD')
         arms = ('left_arm', 'right_arm')
         groups = arms + (('waist',) if self.waist_enabled else ()) + (('base',) if self.base else ())
-        mode = owner if owner in ('teleop', 'mpc', 'mpc_fixed', 'right_hand') else 'external'
         if mode == 'right_hand' and not self.real_session.right_hand_release:
             raise Rejected('UNSUPPORTED_RESOURCE')
         if mode in self.mpc_configuration_errors:
@@ -592,7 +652,11 @@ class Dexbot2Real(Dexbot2Node):
         now = self._now()
         try:
             if request.operation == 'acquire':
-                self._acquire(request.owner, request.resources, now)
+                # Older hand clients claim a stationary hold with an empty resource list.
+                hand_hold = not request.resources and request.owner == 'right_hand'
+                self._acquire(request.owner, request.resources, now, mode='right_hand' if hand_hold else 'external')
+            elif request.operation == 'acquire_right_hand':
+                self._acquire(request.owner, request.resources, now, mode='right_hand')
             elif request.operation == 'renew':
                 self.engine.renew(request.lease_id, request.epoch, now)
             elif request.operation == 'release':
@@ -631,9 +695,19 @@ class Dexbot2Real(Dexbot2Node):
         except ValueError as exc:
             self.engine.halt(now, str(exc))
             raise Rejected(str(exc)) from exc
+        return self._submit_motion(motion, now, msg)
+
+    def _submit_motion(self, motion, now, msg=None):
         receipt = self.engine.submit(motion, now)
-        self.accepted_pub.publish(msg)
+        self.accepted_pub.publish(encode_motion(motion) if msg is None else msg)
         return receipt
+
+    def _control(self, request, reply):
+        try:
+            reply.ok, reply.code = self.engine.control(request.operation, request.lease_id, request.epoch, self._now())
+        except Rejected as exc:
+            reply.ok, reply.code = False, str(exc)
+        return reply
 
     def _submit_service(self, request, reply):
         try:
@@ -642,18 +716,21 @@ class Dexbot2Real(Dexbot2Node):
             reply.accepted, reply.code = True, 'OK'
         except (ValueError, RuntimeError) as exc:
             reply.accepted, reply.code, reply.revision = False, str(exc), self.engine.revision
+            self._event(self._now(), 'REJECTED', reply.code, request.command)
         return reply
 
     def _stream(self, msg):
         try:
+            if msg.mode not in ('joint_target', 'whole_body_target'):
+                raise Rejected('STREAM_REQUIRES_JOINT_TARGET')
             self._accept(msg)
         except (ValueError, RuntimeError) as exc:
-            self.get_logger().debug(str(exc))
+            self._event(self._now(), 'REJECTED', str(exc), msg)
 
     def _request_source(self, mode):
         now = self._now()
         if mode not in ('cancel', 'release'):
-            self._acquire(mode, (), now)
+            self._acquire(mode, (), now, mode=mode)
         elif mode == 'release' or self.real_session.hand_pending:
             self.real_session.requested_release = True
             if self.engine.stopping:
@@ -664,7 +741,7 @@ class Dexbot2Real(Dexbot2Node):
 
     def stop(self):
         now, mono = self._now(), time.monotonic()
-        self.pending_base = None
+        self.pending_base = self.pending_joint_receipt = self.last_receipt_motion = None
         self.base_ack_stamp_ns = 0
         self.requested = self.mpc_reference = None
         self.hand_request_after = now
@@ -705,11 +782,12 @@ class Dexbot2Real(Dexbot2Node):
             return self.last_feedback
         mobile = 'base' in state.groups
         base = self.base.latest(now) if self.base and mobile else None
+        self.base_feedback_stamp = min(base.stamp, base.can_stamp) if base else None
         if state.active is not None and mobile and base is None:
             raise ValueError('DEXBOT2_TRACER_FEEDBACK_LOST')
         self.last_feedback = Feedback(sample.measured_at, sample.positions, base.pose[0] if base else 0.,
                                       base.pose[2] if base else 0., base.velocity if base else (0., 0.),
-                                      simulated=False, joint_velocities=sample.velocities)
+                                      simulated=False, base_y=base.pose[1] if base else 0., joint_velocities=sample.velocities)
         return self.last_feedback
 
     def check_target(self, target, velocity):
@@ -724,7 +802,11 @@ class Dexbot2Real(Dexbot2Node):
         if self.pending_base is not None:
             return False
         self.real_session.check_target(target, self.observer.sample)
-        self._publish_target(target)
+        mark = self._publish_target(target)
+        motion = self.engine.active
+        if (motion is not None and motion is not self.last_receipt_motion and
+                (self.pending_joint_receipt is None or self.pending_joint_receipt[1] is not motion)):
+            self.pending_joint_receipt = mark, motion
 
     def write_combined(self, target, velocity):
         if velocity == (0., 0.):
@@ -745,6 +827,7 @@ class Dexbot2Real(Dexbot2Node):
         self.real_session.check_target(target, self.observer.sample)
         deadline = min(expires, now + self.rt_ack_timeout)
         self.pending_base = self._publish_target(target), motion, deadline
+        return False  # The base write completes in the RT acknowledgement callback.
 
     def _require_rt_ack(self, sample, now):
         if (sample is None or sample.identity != self.real_session.identity or
@@ -790,7 +873,7 @@ class Dexbot2Real(Dexbot2Node):
             self.real_session.phase = self.phase = 'fault'
             self.reason = reason
             return
-        self.pending_base = None
+        self.pending_base = self.pending_joint_receipt = self.last_receipt_motion = None
         self.base_ack_stamp_ns = 0
         if self.engine.lease_id:
             self.engine.halt(now, reason)
@@ -844,6 +927,7 @@ class Dexbot2Real(Dexbot2Node):
     def _make_mpc(self, feedback, *, base=None):
         reference = (lambda: self.mpc_reference) if self.reference_topic else None
         tracer = self.base if base is not None else None
+        from .sources import Dexbot2Mpc
         return Dexbot2Mpc.from_measured(
             self.ocs2_bridge, self.mpc_tasks[self.requested], self.robot, feedback.positions, self.displacement,
             reference=reference, compliance=self.compliance if self.requested == 'mpc' else None,
@@ -895,14 +979,23 @@ class Dexbot2Real(Dexbot2Node):
                     raise ValueError('DEXBOT2_FIXED_BASE_MOVED')
             self._advance_source(feedback, now, monotonic_now)
         self.engine.tick(now)
-        if self.mpc is not None and self.mpc.submitted_reference is not None:
-            motion, reference_stamp = self.mpc.submitted_reference
-            if motion is self.engine.stream_state.applied:
-                self.mpc.mark_applied_reference(reference_stamp, now)
-                self.mpc.submitted_reference = None
         self._watch_base_ack(feedback, now)
 
     def _device_report(self):
+        now = self._now()
+        while self.engine.events:
+            event = self.last_event = self.engine.events.popleft()
+            self._event(event.stamp, event.state, event.code, event)
+        fb = self.engine.feedback
+        stamps = {group: fb.stamp for group, names in self.engine.profile.groups.items()
+                  if all(n in fb.positions for n in names)}
+        if self.base_feedback_stamp is not None:
+            stamps['base'] = self.base_feedback_stamp
+        reference = self.engine.reference
+        positions = dict(zip(self.engine.reference_names, reference.q)) if reference is not None else {}
+        state = execution_state(self.engine, now, self.instance_id, 'dexbot2', self.last_event,
+                                source_stamps=stamps, reference=positions)
+        self.execution_state_pub.publish(state)
         report = {'base_phase': self.base.phase} if self.base is not None else {}
         report.update(lease_active=bool(self.engine.lease_id), revision=self.engine.revision, stop=self.stop_status())
         sample = self.observer.latest(time.monotonic())

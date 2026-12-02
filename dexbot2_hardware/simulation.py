@@ -10,7 +10,6 @@ from std_srvs.srv import SetBool
 from bindu_runtime.common import seconds, spin
 
 from .outlet import Dexbot2Node
-from .sources import Dexbot2Mpc
 
 
 class Dexbot2Simulation(Dexbot2Node):
@@ -50,6 +49,7 @@ class Dexbot2Simulation(Dexbot2Node):
         self.first_sent = 0.
 
     def _make_mpc(self, feedback):
+        from .sources import Dexbot2Mpc
         return Dexbot2Mpc(self.command, self.execution.arm_names, self.robot.profile.limits)
 
     def _request_source(self, mode):

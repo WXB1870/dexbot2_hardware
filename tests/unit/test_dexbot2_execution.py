@@ -1,6 +1,8 @@
 """Dexbot-2 mode transitions against the production wire mapping."""
 from pathlib import Path
 import math
+import os
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -19,6 +21,119 @@ CONFIG = ROOT / 'config/robot_wheel_gen2.json'
 PACKAGES = {'dexbot2_hardware': ROOT}
 STATUS = ('alive=1 ready=1 error=0 hand_held_mask=0 hand_reset=1 sim_restart=1 '
           'state=3 accepted=2 upstream_sample=2 arm_mode=0 write_enable=1')
+
+
+class PublicExecutionTests(unittest.TestCase):
+    def test_timed_trajectory_round_trips_with_derivatives_and_revision(self):
+        from bindu_contracts.contracts import Motion
+        from bindu_runtime.execution_protocol import decode_motion, encode_motion
+        motion = Motion('chunk', 'lease', 4, 'profile', 'task', 'obs', 'joint_reference_segment',
+                        '', 10.25, .75, ('j', 'k'), offsets=(.125, .5), points=((.1, .1), (.2, .2)),
+                        velocities=((.01, .01), (0., 0.)), accelerations=((.02, .02), (0., 0.)), schema_version=2,
+                        resource_groups=('a', 'b'), expected_revision=12, runtime_mode='real')
+        self.assertEqual(decode_motion(encode_motion(motion)), motion)
+
+    def attach_memory_rt(self, host):
+        """Supply stationary S600 samples and consume every write in memory."""
+        from std_msgs.msg import String
+        host.real_session.send = lambda *args, **kwargs: host.get_clock().now().nanoseconds
+        q48 = ','.join(['0'] * 14 + ['-0.2'] + ['0'] * 33)
+        arm = ','.join(['0'] * 14)
+        gains = ','.join(['300'] * 14)
+
+        def observe():
+            ns = host.get_clock().now().nanoseconds
+            fields = STATUS.replace('arm_mode=0', 'arm_mode=2')
+            host._observe_status(String(data=f'{fields} arm_observation=1 rt_session=1 writer=2 rt_ns={ns} '
+                f'bridge_ns={ns} rt_age_ns=0 upstream_stamp_ns={ns} arm_csp_mask=16383 hand_pose=1 '
+                f'q48={q48} csp_reference={arm} drive_csp_kp={gains}'))
+
+        observe()
+        sample = host.observer.sample
+        host.device.capture(sample.measured)
+        host.real_session.identity = sample.identity
+        host.real_session.hold = host.real_session.last_target = dict(sample.reference)
+        host.real_session.phase = 'holding'
+        host.create_timer(.005, observe)
+        self.assertFalse(host.enabled)
+        self.assertIsNone(host.command_pub)
+        self.assertEqual(host.local_sources, ())
+
+    def test_same_ros_client_on_bindu_and_dexbot2(self):
+        import rclpy
+        from rclpy.executors import SingleThreadedExecutor
+        from rclpy.node import Node
+        from bindu_contracts.contracts import Motion
+        from bindu_interfaces.msg import MotionCommand, RuntimeEvent
+        from bindu_interfaces.srv import ControlExecution, Lease, SubmitMotion
+        from bindu_runtime.execution_client import ExecutionClient
+        from bindu_runtime.execution_node import ExecutionNode
+        from bindu_runtime.execution_protocol import encode_motion
+
+        robot = RobotSetup.load(CONFIG, PACKAGES, load_teleop=False)
+        groups = ('left_arm', 'right_arm')
+        names = tuple(j for g in groups for j in robot.profile.groups[g])
+        for host_type, mode in ((ExecutionNode, 'simulation'), (Dexbot2Real, 'real')):
+            with self.subTest(mode=mode), patch.dict(os.environ, BINDU_EXECUTION_ONLY='1'):
+                rclpy.init(args=['--ros-args', '-p', 'profile:=' + str(robot.profile_path),
+                    '-p', 'arm_kp_raw:=[' + ','.join(['300'] * 14) + ']'])
+                executor = SingleThreadedExecutor()
+                host = host_type()
+                source = Node('independent_source')
+                try:
+                    if mode == 'real':
+                        self.attach_memory_rt(host)
+                    client = ExecutionClient(source, profile=robot.profile, runtime_mode=mode)
+                    accepted, events = [], []
+                    source.create_subscription(MotionCommand, 'execution/accepted', accepted.append, 10)
+                    source.create_subscription(RuntimeEvent, 'events', events.append, 10)
+                    executor.add_node(host)
+                    executor.add_node(source)
+
+                    def until(predicate):
+                        deadline = time.monotonic() + 4.
+                        while not predicate() and time.monotonic() < deadline:
+                            executor.spin_once(timeout_sec=.025)
+                        self.assertTrue(predicate(), str(client.state))
+
+                    def call(service, request):
+                        future = service.call_async(request)
+                        until(future.done)
+                        return future.result()
+
+                    until(lambda: client.state and client.state.joints.velocity and client.leases.service_is_ready())
+                    grant = call(client.leases, Lease.Request(operation='acquire', owner='mpc', resources=list(groups)))
+                    self.assertTrue(grant.ok, grant.code)
+                    until(lambda: client.state.lease_active)
+                    q = dict(zip(client.state.joints.name, client.state.joints.position))
+                    motion = Motion('probe-1', grant.lease_id, grant.epoch, grant.profile_hash, 'task', 'obs',
+                        'joint_target', '', source.get_clock().now().nanoseconds / 1e9, 1., names,
+                        tuple(q[n] for n in names), schema_version=2, resource_groups=groups, runtime_mode=mode)
+                    request = SubmitMotion.Request(command=encode_motion(motion))
+                    first = call(client.submit, request)
+                    self.assertTrue(first.accepted, first.code)
+                    self.assertEqual(call(client.submit, request), first)
+                    until(lambda: accepted and client.state.command_id == motion.command_id)
+                    self.assertEqual(accepted, [request.command])
+                    self.assertEqual(client.state.state, 'RUNNING')
+                    self.assertEqual(client.state.lease_epoch, grant.epoch)
+                    self.assertEqual(client.state.revision, first.revision)
+                    if mode == 'real':
+                        until(lambda: any(e.code == 'S600_RT_STREAM_ACK' and e.command_id == motion.command_id
+                                          and e.observation_id == 'obs' for e in events))
+                    stop = ControlExecution.Request(operation='stop', lease_id=grant.lease_id, epoch=grant.epoch)
+                    result = call(client.control, stop)
+                    self.assertEqual((result.ok, result.code), (True, 'STOP_REQUESTED'))
+                    until(lambda: client.state.state == 'CANCELED' and client.state.command_id == motion.command_id)
+                    if client.state.lease_active:
+                        self.assertTrue(call(client.leases, Lease.Request(operation='release',
+                            lease_id=grant.lease_id, epoch=grant.epoch)).ok)
+                    self.assertFalse(call(client.control, stop).ok)
+                finally:
+                    executor.shutdown()
+                    source.destroy_node()
+                    host.destroy_node()
+                    rclpy.shutdown()
 
 
 class Dexbot2ExecutionTests(unittest.TestCase):
@@ -218,7 +333,8 @@ class Dexbot2ExecutionTests(unittest.TestCase):
             accepted_stamp_ns=mark, identity=(1, 2), positions={'j': 0.},
             status=SimpleNamespace(state=3, write_enable=True))
         sample.acknowledges = lambda stamp: sample.accepted_stamp_ns >= stamp
-        engine = SimpleNamespace(lease_id=motion.lease_id, epoch=motion.epoch, expires=2.)
+        engine = SimpleNamespace(lease_id=motion.lease_id, epoch=motion.epoch, expires=2., active=motion,
+                                 applied=None)
         engine.check_lease = lambda *args: StreamingExecutor.check_lease(engine, *args)
         outlet = SimpleNamespace(
             observer=SimpleNamespace(observe=Mock(), sample=sample),
@@ -226,7 +342,8 @@ class Dexbot2ExecutionTests(unittest.TestCase):
             _now=lambda: now, _abort=Mock(), rt_ack_timeout=.1,
             real_session=SimpleNamespace(phase='active', ACTIVE=3, identity=(1, 2), _check_csp=Mock()),
             engine=engine, base=SimpleNamespace(latest=Mock(return_value=True), command=Mock(), pub=Mock()),
-            pending_base=(mark, motion, 1.02824), base_ack_stamp_ns=0)
+            pending_base=(mark, motion, 1.02824), base_ack_stamp_ns=0, pending_joint_receipt=None,
+            _rt_receipt=Mock())
         outlet._require_rt_ack = lambda *args: Dexbot2Real._require_rt_ack(outlet, *args)
         return outlet, mark
 
@@ -239,8 +356,44 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         outlet.base.command.assert_called_once_with((.02, 0.))
         outlet.base.pub.publish.assert_called_once_with(outlet.base.command.return_value)
         self.assertEqual(outlet.base_ack_stamp_ns, mark)
+        self.assertIs(outlet.engine.applied, outlet.engine.active)
+        outlet._rt_receipt.assert_called_once_with(outlet.engine.active, 1.02171)
         self.assertIsNone(outlet.pending_base)
         outlet._abort.assert_not_called()
+
+    def test_superseded_motion_cannot_publish_base_in_the_same_lease(self):
+        outlet, _ = self.base_ack_outlet(1.02171)
+        original = outlet.engine.active
+        outlet.engine.active = SimpleNamespace(lease_id=original.lease_id, epoch=original.epoch,
+                                               base_velocity=(0., 0.))
+        Dexbot2Real._observe_status(outlet, SimpleNamespace(data='late receipt of original frame'))
+        outlet.base.pub.publish.assert_not_called()
+        outlet._rt_receipt.assert_not_called()
+        self.assertIsNone(outlet.engine.applied)
+        self.assertIsNone(outlet.pending_base)
+        outlet._abort.assert_not_called()
+
+    def test_base_deadline_is_checked_after_preparing_the_device_command(self):
+        outlet, _ = self.base_ack_outlet(1.02171)
+        outlet._now = Mock(side_effect=(1.02171, 1.02824))
+        Dexbot2Real._observe_status(outlet, SimpleNamespace(data='matched RT report'))
+        outlet.base.command.assert_called_once()
+        outlet.base.pub.publish.assert_not_called()
+        outlet._abort.assert_called_once_with('DEXBOT2_RT_ACCEPTANCE_TIMEOUT')
+
+    def test_local_source_publishes_the_same_accepted_motion_as_the_engine(self):
+        from bindu_runtime.execution_protocol import decode_motion
+        groups = ('left_arm', 'right_arm')
+        engine = SimpleNamespace(lease_id='lease', epoch=2, owner='teleop', profile=self.robot.profile,
+                                 stream_state=SimpleNamespace(groups=groups), submit=Mock())
+        outlet = SimpleNamespace(engine=engine, accepted_pub=Mock())
+        self.execution.engine = engine
+        self.execution.submit_motion = lambda m, now: Dexbot2Real._submit_motion(outlet, m, now)
+        positions = dict.fromkeys(self.execution.arm_names, .1)
+        session = self.execution.begin('teleop', positions, 1., 10.)
+        self.assertTrue(self.execution.submit_teleop(session, positions, 1.0625, 1.125, 1.0625, 10.0625))
+        motion, _ = engine.submit.call_args.args
+        self.assertEqual(decode_motion(outlet.accepted_pub.publish.call_args.args[0]), motion)
 
     def test_expired_or_unauthorized_rt_ack_cannot_send_base(self):
         for failure in ('DEXBOT2_RT_ACCEPTANCE_TIMEOUT', 'INVALID_LEASE',

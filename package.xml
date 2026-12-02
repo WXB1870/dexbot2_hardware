@@ -10,11 +10,11 @@
   <exec_depend>bindu_execution</exec_depend>
   <exec_depend>bindu_hardware</exec_depend>
   <exec_depend>bindu_interfaces</exec_depend>
-  <exec_depend>bindu_kinematics</exec_depend>
+  <exec_depend condition="$BINDU_EXECUTION_ONLY != '1'">bindu_kinematics</exec_depend>
   <exec_depend>bindu_runtime</exec_depend>
-  <exec_depend>bindu_teleoperation</exec_depend>
+  <exec_depend condition="$BINDU_EXECUTION_ONLY != '1'">bindu_teleoperation</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
-  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend condition="$BINDU_EXECUTION_ONLY != '1'">nav_msgs</exec_depend>
   <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
