@@ -1,9 +1,11 @@
 """Dexbot-2 sources reuse Bindu VR/IK and the existing OCS2 stdio bridge."""
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
 import os
 import subprocess
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -34,6 +36,8 @@ class Dexbot2Teleop:
 
     def tick(self, execution, feedback, now, monotonic_now):
         target, stamps, deadlines = {}, [], []
+        result_until = math.inf
+        timing = execution.profile.stream_timing
         for side, session in self.sessions.items():
             frame = self.frames[side]
             result = self.workers[side].poll()
@@ -44,11 +48,18 @@ class Dexbot2Teleop:
             positions = {**feedback.positions, **execution.reference}
             if session.mode == 'idle':
                 self.pending.pop(side, None)
+                deadline = frame.stamp + session.cfg['input_max_age']
+                if timing:
+                    origin = min(frame.stamp, feedback.measured_at)
+                    if not execution.started_at < feedback.measured_at <= now < origin + timing.result_window:
+                        continue
+                    result_until = min(result_until, origin + timing.result_window)
+                    deadline = min(deadline, origin + timing.command_ttl)
                 if side not in self.hold:
                     self.hold[side] = {name: positions[name] for name in session.names}
                 target.update(self.hold[side])
                 stamps.append(frame.stamp)
-                deadlines.append(frame.stamp + session.cfg['input_max_age'])
+                deadlines.append(deadline)
                 continue
 
             self.hold.pop(side, None)
@@ -60,22 +71,28 @@ class Dexbot2Teleop:
                     raise ValueError('DEXBOT2_IK_CONTEXT_CHANGED')
                 self.pending[side] = (dict(zip(request.names, map(float, result.positions))), request)
             worker = self.workers[side]
-            if side not in self.pending and not worker.busy:
-                request = session.request(positions, feedback.stamp, now)
+            if (side not in self.pending and not worker.busy and
+                    (not timing or feedback.measured_at > execution.started_at)):
+                request = session.request(positions, feedback.measured_at, now)
                 if request is not None:
                     worker.submit(request)
             if side in self.pending:
                 arm, request = self.pending[side]
-                if request.generation != session.generation:
+                if (request.generation != session.generation or
+                        (request.result_valid_until is not None and now >= request.result_valid_until)):
                     del self.pending[side]
                     continue
+                if request.result_valid_until is not None:
+                    result_until = min(result_until, request.result_valid_until)
                 target.update(arm)
                 stamps.append(request.stamp)
                 deadlines.append(min(request.expires, frame.stamp + session.cfg['input_max_age']))
 
-        if len(stamps) == len(self.sessions) and execution.submit_teleop(
-                execution.active_epoch, target, max(stamps), min(deadlines), now, monotonic_now):
-            self.pending.clear()
+        if len(stamps) == len(self.sessions):
+            now = execution.admission_time(now)
+            if now < result_until and execution.submit_teleop(
+                    execution.active_epoch, target, max(stamps), min(deadlines), now, monotonic_now):
+                self.pending.clear()
 
     def close(self):
         for worker in self.workers.values():
@@ -166,6 +183,16 @@ def gated_motion_rows(rows, posture, gates, weight):
                  for row, gate in zip(rows, gates))
 
 
+@dataclass(frozen=True)
+class _PendingSolve:
+    observed: float
+    result_until: float
+    command_until: float
+    solve_until_mono: float
+    reference_stamp: float | None
+    lease: object
+
+
 class Dexbot2Mpc:
     """One outstanding OCS2 solve using measured q and a Cartesian horizon."""
 
@@ -193,8 +220,9 @@ class Dexbot2Mpc:
             args.append('--gated' if gated_motion is not None else '--base-reference')
         self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         os.set_blocking(self.process.stdin.fileno(), False)
-        os.set_blocking(self.process.stdout.fileno(), False)
-        self.buffer = b''
+        # Capture pipe arrival separately from the 50 Hz control poll.
+        self.reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix='dexbot2-mpc-reply')
+        self.next_reply = self.reader.submit(self._receive)
         self.unsent = b''
         self.names = ()
         self.pending = None
@@ -278,19 +306,17 @@ class Dexbot2Mpc:
         source.workdir = directory
         return source
 
+    def _receive(self):
+        line = self.process.stdout.readline()
+        if not line.endswith(b'\n'):
+            raise RuntimeError('DEXBOT2_MPC_BRIDGE_EXITED')
+        return time.monotonic(), line
+
     def _read(self):
-        if b'\n' not in self.buffer:
-            try:
-                chunk = os.read(self.process.stdout.fileno(), 4096)
-            except BlockingIOError:
-                return None
-            if not chunk:
-                raise RuntimeError('DEXBOT2_MPC_BRIDGE_EXITED')
-            self.buffer += chunk
-        line, separator, rest = self.buffer.partition(b'\n')
-        if not separator:
+        if not self.next_reply.done():
             return None
-        self.buffer = rest
+        self.reply_received, line = self.next_reply.result()
+        self.next_reply = self.reader.submit(self._receive)
         return line.decode().split()
 
     def ready(self):
@@ -325,7 +351,7 @@ class Dexbot2Mpc:
         return True
 
     def _write_request(self, now):
-        if now >= self.pending[1]:
+        if now >= self.pending.result_until:
             raise TimeoutError('DEXBOT2_MPC_REQUEST_EXPIRED')
         self._flush_request()
 
@@ -362,36 +388,42 @@ class Dexbot2Mpc:
                 raise ValueError('DEXBOT2_MPC_NONFINITE')
             if any(abs(speeds[name]) > 1e-8 for name in set(speeds) - self.solve_joints):
                 raise ValueError('DEXBOT2_MPC_BODY_MOVEMENT')
-            observed, deadline, ref_stamp, lease = self.pending
+            pending = self.pending
             self.pending = None
-            if lease != execution.active_epoch:
+            if pending.lease != execution.active_epoch:
                 return
+            now = execution.admission_time(now)
             # A slow first live solve can consume most of the sample budget. Use that
             # result only to maintain the frozen hold when RT has too little time.
             hold = (execution.engine is not None and velocity is not None and
                     velocity != (0., 0.) and execution.last_observed == execution.started_at and
-                    deadline - now < 2 * execution.profile.control_period)
-            accepted = execution.submit_mpc(lease, {name: speeds[name] for name in self.command_joints},
-                                            observed, deadline, now, monotonic_now,
-                                            base_velocity=velocity, hold=hold)
-            if accepted and not hold and ref_stamp is not None:
-                if execution.engine is None:
-                    self.mark_applied_reference(ref_stamp, now)
-                else:
-                    self.submitted_reference = execution.engine.stream_state.active, ref_stamp
+                    pending.command_until - now < 2 * execution.profile.control_period)
+            if self.reply_received <= pending.solve_until_mono and now < pending.result_until:
+                accepted = execution.submit_mpc(pending.lease, {name: speeds[name] for name in self.command_joints},
+                                                pending.observed, pending.command_until, now, monotonic_now,
+                                                base_velocity=velocity, hold=hold)
+                if accepted and not hold and pending.reference_stamp is not None:
+                    if execution.engine is None:
+                        self.mark_applied_reference(pending.reference_stamp, now)
+                    else:
+                        self.submitted_reference = execution.engine.stream_state.active, pending.reference_stamp
 
         observed = feedback.measured_at
-        if max(execution.started_at, self.last_requested) < observed <= now < observed + execution.profile.max_tick_gap:
+        timing = execution.profile.stream_timing
+        oldest = min(observed, base.stamp, base.can_stamp) if base is not None else observed
+        result_until = oldest + (timing.result_window if timing else execution.profile.max_tick_gap)
+        command_until = oldest + (timing.command_ttl if timing else execution.profile.max_tick_gap)
+        if reference is not None:
+            result_until = min(result_until, reference.expires)
+            command_until = min(command_until, reference.expires)
+        if max(execution.started_at, self.last_requested) < observed <= now < result_until:
             tolerance = execution.profile.feedback_tolerances['joint_position']
             if any(abs(feedback.positions[name] - q) > tolerance
                    for name, q in self.context.items() if name not in self.names):
                 raise ValueError('DEXBOT2_MPC_FIXED_JOINTS_MISMATCH')
             values = [observed - execution.started_at]
-            deadline = observed + execution.profile.max_tick_gap
             if base is not None:
                 values.extend(base.pose)
-                deadline = min(deadline, base.stamp + execution.profile.max_tick_gap,
-                               base.can_stamp + execution.profile.max_tick_gap)
             values.extend(feedback.positions[name] for name in self.names)
             if reference is not None:
                 if self.first_reference is None:
@@ -408,10 +440,10 @@ class Dexbot2Mpc:
                     posture, gates, weight = self.gated_motion(rows, self.names, self.anchor[3:7], values[0])
                     rows = gated_motion_rows(rows, posture, gates, weight)
                 values.extend((len(rows), *(value for row in rows for value in row)))
-                deadline = min(deadline, reference.expires)
             self.unsent = (' '.join(map(str, values)) + '\n').encode()
-            self.pending = (observed, deadline, reference.stamp if reference is not None else None,
-                            execution.active_epoch)
+            solve_until = time.monotonic() + timing.solve_budget if timing else math.inf
+            self.pending = _PendingSolve(observed, result_until, command_until, solve_until,
+                                         reference.stamp if reference is not None else None, execution.active_epoch)
             self.last_requested = observed
             self._write_request(now)
 
@@ -424,10 +456,11 @@ class Dexbot2Mpc:
         if process.poll() is None:
             process.kill()
         process.stdin.close()
-        process.stdout.close()
 
         def reap():
             process.wait()
+            self.reader.shutdown()
+            process.stdout.close()
             if directory is not None:
                 directory.cleanup()
 

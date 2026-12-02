@@ -2,9 +2,10 @@
 from collections import deque
 from dataclasses import dataclass, field, replace
 import math
+from bindu_contracts.profile import FEEDBACK_MAX_AGE
 
 class SoemFeedbackGate:
-    def __init__(self, mapping, max_age=0.2, future_tolerance=0.05):
+    def __init__(self, mapping, max_age=FEEDBACK_MAX_AGE, future_tolerance=0.05):
         if not 0 < max_age <= 1 or not 0 <= future_tolerance <= max_age:
             raise ValueError('SOEM_FEEDBACK_TIME_CONFIG')
         self.mapping = mapping

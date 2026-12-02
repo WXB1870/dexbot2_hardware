@@ -2,9 +2,6 @@
   "simulation_only": true,
   "side": "left",
   "resource_group": "left_arm",
-  "input_max_age": 0.25,
-  "feedback_max_age": 0.2,
-  "command_max_age": 0.4,
   "engage_seconds": 1.0,
   "position_scale": 1.0,
   "mapping_mode": "robot_base",
@@ -54,7 +51,6 @@
       "right_joint7": 0.0
     },
     "smooth_weight": 0.1,
-    "solve_timeout": 0.15,
     "position_tolerance": 0.025,
     "rotation_tolerance": 0.15,
     "max_joint_step": 0.25,

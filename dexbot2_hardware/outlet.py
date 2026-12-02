@@ -75,10 +75,11 @@ class Dexbot2Executor(StreamingExecutor):
 class Dexbot2Execution:
     """Generate joint references from local sources and submit them to Bindu."""
 
-    def __init__(self, profile, publish, *, limit_mpc_position=None, submit_motion=None):
+    def __init__(self, profile, publish, *, limit_mpc_position=None, submit_motion=None, clock=None):
         self.profile = profile
         self.publish = publish
         self.submit_motion = submit_motion
+        self.clock = clock
         self.engine = None
         self.limit_mpc_position = limit_mpc_position
         self.arm_names = tuple(profile.groups['left_arm']) + tuple(profile.groups['right_arm'])
@@ -116,7 +117,12 @@ class Dexbot2Execution:
         return (self.mode is not None and
                 monotonic_now - self.last_progress > self.profile.max_tick_gap)
 
+    def admission_time(self, tick_time):
+        return self.clock() if self.clock is not None else tick_time
+
     def _current(self, session, source, observed, valid_until, now, monotonic_now):
+        if self.profile.stream_timing:
+            valid_until = min(valid_until, observed + self.profile.stream_timing.result_window)
         return (session == self.active_epoch and self.mode == source and
                 self.last_observed < observed <= now < valid_until and
                 not self.expired(monotonic_now))
@@ -153,6 +159,8 @@ class Dexbot2Execution:
         return self._submit(reference, observed, valid_until, now, monotonic_now, base_velocity)
 
     def _submit(self, reference, observed, valid_until, now, monotonic_now, base_velocity=None):
+        if self.profile.stream_timing:
+            valid_until = min(valid_until, observed + self.profile.stream_timing.command_ttl)
         if self.engine is None:
             for name, position in reference.items():
                 low, high = self.profile.limits[name]
@@ -198,7 +206,8 @@ class Dexbot2Node(Node):
         self.local_sources = tuple(sources)
         self.robot = RobotSetup.load(robot_config, load_teleop='teleop' in self.local_sources)
         self.execution = Dexbot2Execution(self.robot.profile, self._publish_target,
-                                          limit_mpc_position=limit_mpc_position, submit_motion=submit_motion)
+                                          limit_mpc_position=limit_mpc_position, submit_motion=submit_motion,
+                                          clock=self._now)
         self.device = Dexbot2Device(self.robot.position_mapping, self.execution.arm_names,
                                     self.robot.profile.groups.get('waist', ()))
         namespace = '/robot' if runtime_mode == 'real' else '/dexbot2_sim'
@@ -656,7 +665,7 @@ class Dexbot2Real(Dexbot2Node):
         if self.base is not None and (self.base.phase not in ('idle', 'stopped') or
                 ('base' in resources and not self.base.still(self.base.latest(now)))):
             raise Rejected('DEXBOT2_TRACER_STOP_UNCONFIRMED')
-        self.engine.acquire(owner, resources, 2., now)
+        self.engine.acquire(owner, resources, self.engine.profile.lease_ttl, now)
         self.requested = mode
         self.reference_after = self.mpc_selected_at = self.hand_request_after = now
         self.ready_deadline = time.monotonic() + self.ready_timeout
@@ -993,7 +1002,9 @@ class Dexbot2Real(Dexbot2Node):
                 self.engine.halt(now, 'DEXBOT2_SOURCE_READY_TIMEOUT')
                 self.reason = 'DEXBOT2_SOURCE_READY_TIMEOUT'
                 return
-            self.engine.renew(self.engine.lease_id, self.engine.epoch, now)
+            ttl = self.engine.profile.lease_ttl
+            if not self.engine.profile.stream_timing or now >= self.engine.stream_state.expires - .9 * ttl:
+                self.engine.renew(self.engine.lease_id, self.engine.epoch, now)
         if (self.phase == 'holding' and self.requested not in (None, 'right_hand')
                 and self.engine.lease_id and self._ready(now, feedback)):
             if self.requested == 'external':

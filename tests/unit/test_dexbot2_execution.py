@@ -13,7 +13,7 @@ from bindu_runtime.robot_setup import RobotSetup
 
 from dexbot2_hardware.device import Dexbot2Device, Dexbot2RealSession, Dexbot2RtObserver, Dexbot2Status
 from dexbot2_hardware.outlet import Dexbot2Execution, Dexbot2Node, Dexbot2Real
-from dexbot2_hardware.sources import Dexbot2Mpc, Dexbot2MpcReference
+from dexbot2_hardware.sources import Dexbot2Mpc, Dexbot2MpcReference, Dexbot2Teleop
 from dexbot2_hardware.tracer import Dexbot2Tracer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -226,6 +226,47 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         self.assertEqual((len(self.robot.active_joints), len(self.robot.context_joints)), (14, 5))
         self.assertEqual(self.robot.active_joints[:7], tuple(f'left_joint{i}' for i in range(1, 8)))
         self.assertEqual(self.robot.base_frame, 'dipan_link')
+        timing = self.robot.profile.stream_timing
+        self.assertEqual((timing.frame_period, timing.input_timeout, timing.lease_ttl), (.02, .25, 2.))
+        self.assertEqual((timing.solve_budget, timing.result_window, timing.command_ttl), (.03, .06, .08))
+        for config in self.robot.single_arm_configs.values():
+            self.assertEqual(config['kinematics']['solve_timeout'], .03)
+            self.assertEqual(config['kinematics']['worker_timeout'], .35)
+
+    def test_teleop_pairs_only_results_still_fresh_at_submission(self):
+        execution = self.execution
+        positions = dict.fromkeys(self.robot.profile.limits, 0.)
+        execution.begin('teleop', positions, 1., 10.)
+        source = Dexbot2Teleop.__new__(Dexbot2Teleop)
+        source.workers = {side: Mock(busy=False) for side in ('left', 'right')}
+        source.sessions = {side: Mock(mode='follow', generation=1, cfg={'input_max_age': .25})
+                           for side in source.workers}
+        source.frames = {side: SimpleNamespace(stamp=1.05) for side in source.sessions}
+        source.hold, source.pending = {}, {}
+        measured = SimpleNamespace(positions=positions, measured_at=1.01, stamp=1.05)
+        for side, worker in source.workers.items():
+            worker.poll.return_value = source.sessions[side].request.return_value = None
+        source.tick(execution, measured, 1.05, 10.05)
+        for session in source.sessions.values():
+            session.request.assert_called_once_with(positions, 1.01, 1.05)
+        measured.measured_at = .99
+        source.tick(execution, measured, 1.05, 10.05)
+        for session in source.sessions.values():
+            self.assertEqual(session.request.call_count, 1)
+        measured.measured_at = 1.01
+
+        for side, origin in [('left', 1.01), ('right', 1.05)]:
+            request = SimpleNamespace(generation=1, stamp=1.05, result_valid_until=origin + .06,
+                                      expires=origin + .08)
+            joint = self.robot.profile.groups[side + '_arm'][0]
+            source.pending[side] = ({joint: 0.}, request)
+        now = source.pending['left'][1].result_valid_until
+        execution.clock = lambda: now
+        source.tick(execution, measured, now - .001, 10.069)
+        self.assertEqual(self.sent, [])
+        source.tick(execution, measured, now, 10.07)
+        self.assertNotIn('left', source.pending)
+        self.assertEqual(self.sent, [])
 
     def test_handoff_uses_measurement_and_revokes_old_source_in_both_directions(self):
         feedback = self.capture(1., .1)
@@ -343,15 +384,19 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         source.applied_reference = None
         source.context, source.last_requested, source.unsent = {}, 0., b''
         source._write_request = lambda now: setattr(source, 'unsent', b'')
-        source._read = lambda: ['input', *(['0'] * 11), '1', *(['0'] * (len(source.names) - 1))]
+        def read_reply():
+            source.reply_received = source.pending.solve_until_mono
+            return ['input', *(['0'] * 11), '1', *(['0'] * (len(source.names) - 1))]
+        source._read = read_reply
         source.reference = lambda: hold
         sample = SimpleNamespace(positions=feedback.positions, stamp=1.06, measured_at=.99)
         source.tick(self.execution, sample, 1.07, 10.07)
         self.assertIsNone(source.pending)  # captured before this source owned the arms
         sample.measured_at = 1.05
         source.tick(self.execution, sample, 1.07, 10.07)
-        self.assertAlmostEqual(source.pending[0], 1.05)
-        self.assertAlmostEqual(source.pending[1], 1.15)
+        self.assertEqual(source.pending.observed, 1.05)
+        self.assertEqual(source.pending.result_until, 1.05 + .06)
+        self.assertEqual(source.pending.command_until, 1.05 + .08)
         source.reference = lambda: travelling
         source.tick(self.execution, sample, 1.08, 10.08)
         self.assertEqual(source.applied_reference, (1.01, 1.08))
@@ -374,6 +419,39 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         source.tick(self.execution, sample, 1.282, 10.282)
         self.assertIsNone(source.pending)
         self.assertEqual(len(self.sent), 2)
+
+    def test_mpc_solve_arrival_and_control_poll_have_distinct_deadlines(self):
+        source = Dexbot2Mpc.__new__(Dexbot2Mpc)
+        source.reference = source.tracer = source.compliance = source.pending = None
+        source.names = source.command_joints = self.execution.arm_names
+        source.solve_joints = set(source.names)
+        source.context, source.unsent = {}, b''
+        source._write_request = lambda now: setattr(source, 'unsent', b'')
+        source._read = lambda: ['input', *(['0'] * (9 + len(source.names)))]
+        positions = self.capture(1., .1).positions
+        sample = SimpleNamespace(measured_at=1.01, positions=positions)
+        for offset, poll_age, accepted in ((.03, .05, True), (.030001, .05, False), (.02, .06, False)):
+            with self.subTest(reply=offset, poll=poll_age):
+                self.execution.end()
+                self.execution.begin('mpc', positions, 1., 10.)
+                source.last_requested = 0.
+                self.sent.clear()
+                with patch('dexbot2_hardware.sources.time.monotonic', return_value=10.01):
+                    source.tick(self.execution, sample, 1.01, 10.01)
+                source.reply_received = 10.01 + offset
+                source.tick(self.execution, sample, sample.measured_at + poll_age, 10.01 + poll_age)
+                self.assertEqual(len(self.sent), int(accepted))
+
+    def test_mpc_pipe_captures_arrival_before_control_poll(self):
+        source = Dexbot2Mpc(['cat'], ('joint',), ('joint',))
+        self.addCleanup(source.close)
+        os.write(source.process.stdin.fileno(), b'ready joint\n')
+        source.next_reply.result(timeout=2.)
+        self.assertTrue(source.ready())
+        os.write(source.process.stdin.fileno(), b'input 0\n')
+        received, _ = source.next_reply.result(timeout=2.)
+        self.assertEqual(source._read(), ['input', '0'])
+        self.assertEqual(source.reply_received, received)
 
     def test_rt_acknowledges_previous_write_with_newer_sample_pending(self):
         observer = Dexbot2RtObserver(self.device)
@@ -624,9 +702,9 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         session = self.execution.begin('mpc', positions, 1., 10.)
         self.execution.limit_mpc_position = Mock(side_effect=AssertionError('hold is already frozen'))
         with patch.object(self.execution, '_submit', return_value=True) as submit:
-            self.assertTrue(self.execution.submit_mpc(session, {}, 1.02, 1.1, 1.08, 10.08,
+            self.assertTrue(self.execution.submit_mpc(session, {}, 1.02, 1.1, 1.075, 10.075,
                                                       base_velocity=(.02, 0.), hold=True))
-        submit.assert_called_once_with(self.execution.reference, 1.02, 1.1, 1.08, 10.08, (0., 0.))
+        submit.assert_called_once_with(self.execution.reference, 1.02, 1.1, 1.075, 10.075, (0., 0.))
 
     def test_expiry_cannot_create_a_second_packet(self):
         mpc = self.execution.begin('mpc', self.capture(1., .1).positions, 1., 10.)
@@ -756,3 +834,16 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         self.assertTrue(session.requested_release)
         engine.halt.assert_called_once_with(11., 'DEXBOT2_SOURCE_READY_TIMEOUT')
         engine.renew.assert_not_called()
+
+    def test_local_source_renews_after_one_tenth_of_lease(self):
+        profile = self.robot.profile
+        state = SimpleNamespace(expires=12.)
+        engine = SimpleNamespace(profile=profile, lease_id='source', epoch=1, stream_state=state,
+                                 tick=Mock(), renew=Mock())
+        rig = SimpleNamespace(nominal_base=False, base=None, real_session=SimpleNamespace(phase='holding', step=Mock()),
+                              phase='holding', engine=engine, requested='mpc', ready_deadline=15.,
+                              _ready=Mock(return_value=False), release_after_stop=False, _watch_base_ack=Mock())
+        Dexbot2Real._advance(rig, None, 10.18, 10.18)
+        engine.renew.assert_not_called()
+        Dexbot2Real._advance(rig, None, 10.21, 10.21)
+        engine.renew.assert_called_once_with('source', 1, 10.21)
