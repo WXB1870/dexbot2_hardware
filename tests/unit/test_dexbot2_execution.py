@@ -8,12 +8,13 @@ import unittest
 from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
+from bindu_contracts.teleoperation import IKResult, VRFrame
 from bindu_execution.executor import StreamingExecutor
 from bindu_runtime.robot_setup import RobotSetup
 
 from dexbot2_hardware.device import Dexbot2Device, Dexbot2RealSession, Dexbot2RtObserver, Dexbot2Status
 from dexbot2_hardware.outlet import Dexbot2Execution, Dexbot2Node, Dexbot2Real
-from dexbot2_hardware.sources import Dexbot2Mpc, Dexbot2MpcReference
+from dexbot2_hardware.sources import Dexbot2Mpc, Dexbot2MpcReference, Dexbot2Teleop
 from dexbot2_hardware.tracer import Dexbot2Tracer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -226,6 +227,60 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         self.assertEqual((len(self.robot.active_joints), len(self.robot.context_joints)), (14, 5))
         self.assertEqual(self.robot.active_joints[:7], tuple(f'left_joint{i}' for i in range(1, 8)))
         self.assertEqual(self.robot.base_frame, 'dipan_link')
+
+    def test_dual_vr_combines_arm_targets_and_stops_advancing_on_one_sided_loss(self):
+        pose = (1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.)
+
+        class Worker:
+            ready = True
+            pending = None
+
+            @property
+            def busy(self):
+                return self.pending is not None
+
+            def submit(self, request):
+                delta = .001 if request.names[0] == 'left_joint1' else -.001
+                positions = (request.seed[0] + delta, *request.seed[1:]) if request.target else request.seed
+                self.pending = IKResult(request, True, 'OK', positions, pose)
+
+            def poll(self):
+                result, self.pending = self.pending, None
+                return result
+
+        with patch('bindu_kinematics.worker.KinematicsWorker', side_effect=lambda _: Worker()):
+            teleop = Dexbot2Teleop(self.robot.single_arm_configs)
+        node = SimpleNamespace(execution=self.execution, teleop=teleop)
+
+        def cycle(seq, left_grip, right_grip):
+            now = 1. + seq * self.robot.profile.control_period
+            for side, grip in (('left', left_grip), ('right', right_grip)):
+                if grip is not None:
+                    teleop.frames[side] = VRFrame('pico', seq, now, side, pose, grip, 0., False, False, True)
+            Dexbot2Node._advance_source(node, self.capture(now, 0.), now, now)
+
+        teleop.frames['left'] = VRFrame('pico', 0, 1., 'left', pose, 0., 0., False, False, True)
+        self.assertFalse(teleop.ready(1.))
+        teleop.frames['right'] = VRFrame('pico', 0, 1., 'right', pose, 0., 0., False, False, True)
+        self.assertTrue(teleop.ready(1.))
+        self.execution.begin('teleop', self.capture(1., 0.).positions, 1., 1.)
+        cycle(1, 0., 0.)
+        for seq in range(2, 60):
+            cycle(seq, 1., 0.)
+        self.assertGreater(self.sent[-1][0], 0.)
+        self.assertEqual(self.sent[-1][7], 0.)
+
+        both_pressed = len(self.sent)
+        for seq in range(60, 120):
+            cycle(seq, 1., 1.)
+        combined = self.sent[both_pressed:]
+        self.assertTrue(any(after[0] > before[0] and after[7] < before[7]
+                            for before, after in zip(combined, combined[1:])))
+        self.assertEqual(len(self.sent[-1]), 48)
+
+        with self.assertRaisesRegex(ValueError, 'DEXBOT2_SOURCE_INTERRUPTED'):
+            for seq in range(120, 135):
+                cycle(seq, 1., None)
 
     def test_handoff_uses_measurement_and_revokes_old_source_in_both_directions(self):
         feedback = self.capture(1., .1)

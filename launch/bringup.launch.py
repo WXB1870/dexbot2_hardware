@@ -1,4 +1,4 @@
-"""Start the Dexbot-2 adapter and record its state in the same namespace."""
+"""Start the Dexbot-2 adapter with optional VR input and recording."""
 import json
 from pathlib import Path
 from uuid import uuid4
@@ -22,16 +22,25 @@ def start_nodes(context):
     parameters.append({'robot_config': str(robot), 'run_id': run_id})
     adapter = Node(package='dexbot2_hardware', executable='dexbot2_real', namespace=namespace,
                    parameters=parameters, output='screen')
+    nodes = [adapter]
     mode = LaunchConfiguration('recording_mode').perform(context)
-    if mode == 'off':
-        return [adapter]
+    vr_enabled = LaunchConfiguration('vr_enabled').perform(context) == 'true'
+    if mode == 'off' and not vr_enabled:
+        return nodes
     profile = resolve_file(json.loads(robot.read_text())['profile'], robot)
-    recorder = Node(package='bindu_runtime', executable='recorder', namespace=namespace,
-                    parameters=[{'runtime_mode': 'real', 'device_backend': 'dexbot2',
-                                 'profile': str(profile), 'run_id': run_id, 'recording_mode': mode,
-                                 'output': ParameterValue(LaunchConfiguration('output'), value_type=str)}],
-                    output='screen')
-    return [recorder, adapter]
+    common = {'runtime_mode': 'real', 'profile': str(profile), 'run_id': run_id}
+    if vr_enabled:
+        vr = {key: ParameterValue(LaunchConfiguration('vr_' + key), value_type=str)
+              for key in ('host', 'cert_file', 'key_file')}
+        vr['port'] = ParameterValue(LaunchConfiguration('vr_port'), value_type=int)
+        nodes.append(Node(package='bindu_runtime', executable='vr_input', namespace=namespace,
+                          parameters=[{**common, **vr, 'side': 'both'}], output='screen'))
+    if mode != 'off':
+        nodes.insert(0, Node(package='bindu_runtime', executable='recorder', namespace=namespace,
+                             parameters=[{**common, 'device_backend': 'dexbot2', 'recording_mode': mode,
+                                          'output': ParameterValue(LaunchConfiguration('output'), value_type=str)}],
+                             output='screen'))
+    return nodes
 
 
 def generate_launch_description():
@@ -43,5 +52,10 @@ def generate_launch_description():
         DeclareLaunchArgument('run_id', default_value=uuid4().hex),
         DeclareLaunchArgument('output', default_value=str(Path.home() / 'dexbot2-runs')),
         DeclareLaunchArgument('recording_mode', default_value='normal', choices=['normal', 'compact', 'off']),
+        DeclareLaunchArgument('vr_enabled', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('vr_host', default_value='127.0.0.1'),
+        DeclareLaunchArgument('vr_port', default_value='8012'),
+        DeclareLaunchArgument('vr_cert_file', default_value=''),
+        DeclareLaunchArgument('vr_key_file', default_value=''),
         OpaqueFunction(function=start_nodes),
     ])
