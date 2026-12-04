@@ -34,6 +34,8 @@ class Dexbot2Teleop:
 
     def tick(self, execution, feedback, now, monotonic_now):
         target, stamps, deadlines = {}, [], []
+        following = []
+        positions = {**feedback.positions, **execution.reference}
         for side, session in self.sessions.items():
             frame = self.frames[side]
             result = self.workers[side].poll()
@@ -41,7 +43,6 @@ class Dexbot2Teleop:
                 continue
             session.ingest(frame, now)
             session.check(now)
-            positions = {**feedback.positions, **execution.reference}
             if session.mode == 'idle':
                 self.pending.pop(side, None)
                 if side not in self.hold:
@@ -51,6 +52,7 @@ class Dexbot2Teleop:
                 deadlines.append(frame.stamp + session.cfg['input_max_age'])
                 continue
 
+            following.append((side, session))
             self.hold.pop(side, None)
             if result is not None and session.accept_result(result, now):
                 request = result.request
@@ -59,11 +61,6 @@ class Dexbot2Teleop:
                        if name not in execution.arm_names):
                     raise ValueError('DEXBOT2_IK_CONTEXT_CHANGED')
                 self.pending[side] = (dict(zip(request.names, map(float, result.positions))), request)
-            worker = self.workers[side]
-            if side not in self.pending and not worker.busy:
-                request = session.request(positions, feedback.stamp, now)
-                if request is not None:
-                    worker.submit(request)
             if side in self.pending:
                 arm, request = self.pending[side]
                 if request.generation != session.generation:
@@ -76,6 +73,15 @@ class Dexbot2Teleop:
         if len(stamps) == len(self.sessions) and execution.submit_teleop(
                 execution.active_epoch, target, max(stamps), min(deadlines), now, monotonic_now):
             self.pending.clear()
+            positions.update(execution.reference)
+
+        # Start the next solve as soon as the previous pair is submitted.
+        for side, session in following:
+            worker = self.workers[side]
+            if side not in self.pending and not worker.busy:
+                request = session.request(positions, feedback.stamp, now)
+                if request is not None:
+                    worker.submit(request)
 
     def close(self):
         for worker in self.workers.values():

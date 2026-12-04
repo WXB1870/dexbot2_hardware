@@ -235,6 +235,10 @@ class Dexbot2ExecutionTests(unittest.TestCase):
             ready = True
             pending = None
 
+            def __init__(self, controls_right_arm):
+                self.controls_right_arm = controls_right_arm
+                self.polls_until_result = 0
+
             @property
             def busy(self):
                 return self.pending is not None
@@ -242,18 +246,25 @@ class Dexbot2ExecutionTests(unittest.TestCase):
             def submit(self, request):
                 delta = .001 if request.names[0] == 'left_joint1' else -.001
                 positions = (request.seed[0] + delta, *request.seed[1:]) if request.target else request.seed
+                self.polls_until_result = 4 if self.controls_right_arm and request.target else 1
                 self.pending = IKResult(request, True, 'OK', positions, pose)
 
             def poll(self):
+                if self.pending is not None:
+                    self.polls_until_result -= 1
+                    if self.polls_until_result:
+                        return None
                 result, self.pending = self.pending, None
                 return result
 
-        with patch('bindu_kinematics.worker.KinematicsWorker', side_effect=lambda _: Worker()):
+        with patch('bindu_kinematics.worker.KinematicsWorker',
+                   side_effect=lambda config: Worker(config['joint_names'][0] == 'right_joint1')):
             teleop = Dexbot2Teleop(self.robot.single_arm_configs)
         node = SimpleNamespace(execution=self.execution, teleop=teleop)
 
         def cycle(seq, left_grip, right_grip):
-            now = 1. + seq * self.robot.profile.control_period
+            # Four polls fit within the watchdog, even with 1 ms of timer jitter.
+            now = 1. + seq * (self.robot.profile.control_period + .001)
             for side, grip in (('left', left_grip), ('right', right_grip)):
                 if grip is not None:
                     teleop.frames[side] = VRFrame('pico', seq, now, side, pose, grip, 0., False, False, True)
