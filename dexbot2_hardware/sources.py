@@ -41,8 +41,8 @@ class Dexbot2Teleop:
             result = self.workers[side].poll()
             if frame.stamp <= execution.started_at:
                 continue
-            session.ingest(frame, now)
-            session.check(now)
+            if not session.ingest(frame, now):
+                session.check(now)
             if session.mode == 'idle':
                 self.pending.pop(side, None)
                 if side not in self.hold:
@@ -79,7 +79,7 @@ class Dexbot2Teleop:
         for side, session in following:
             worker = self.workers[side]
             if side not in self.pending and not worker.busy:
-                request = session.request(positions, feedback.stamp, now)
+                request = session.request(positions, feedback.stamp, now, input_checked=True)
                 if request is not None:
                     worker.submit(request)
 
@@ -370,8 +370,6 @@ class Dexbot2Mpc:
                 raise ValueError('DEXBOT2_MPC_BODY_MOVEMENT')
             observed, deadline, ref_stamp, lease = self.pending
             self.pending = None
-            if lease != execution.active_epoch:
-                return
             # A slow first live solve can consume most of the sample budget. Use that
             # result only to maintain the frozen hold when RT has too little time.
             hold = (execution.engine is not None and velocity is not None and

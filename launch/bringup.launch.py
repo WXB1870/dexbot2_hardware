@@ -38,6 +38,8 @@ def start_nodes(context):
     if mode != 'off':
         nodes.insert(0, Node(package='bindu_runtime', executable='recorder', namespace=namespace,
                              parameters=[{**common, 'device_backend': 'dexbot2', 'recording_mode': mode,
+                                          'feedback_topic': '/robot/feedback',
+                                          'feedback_type': 'soem_shm_control/msg/RobotFeedback',
                                           'output': ParameterValue(LaunchConfiguration('output'), value_type=str)}],
                              output='screen'))
     return nodes

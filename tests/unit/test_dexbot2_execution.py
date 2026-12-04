@@ -24,6 +24,21 @@ STATUS = ('alive=1 ready=1 error=0 hand_held_mask=0 hand_reset=1 sim_restart=1 '
           'state=3 accepted=2 upstream_sample=2 arm_mode=0 write_enable=1')
 
 
+def rt_feedback(device, stamp_ns, *, positions=None, velocities=None, **fields):
+    from soem_shm_control.msg import RobotFeedback
+
+    defaults = dict(alive=True, ready=True, hand_reset=True, hand_pose=True, rt_ns=stamp_ns,
+                    session=1, writer=2, state=3, write_enable=True, arm_mode=2,
+                    accepted=2, upstream_sample=2, upstream_stamp_ns=stamp_ns,
+                    arm_csp_mask=16383, csp_reference=[0.] * 18, drive_csp_kp=[300.] * 14)
+    message = RobotFeedback(**{**defaults, **fields})
+    message.joints.header.stamp.sec, message.joints.header.stamp.nanosec = divmod(stamp_ns, 10**9)
+    message.joints.name = list(device.mapping.channels)
+    message.joints.position = positions if positions is not None else [0.] * 48
+    message.joints.velocity = velocities if velocities is not None else [0.] * 18 + [math.nan] * 30
+    return message
+
+
 class PublicExecutionTests(unittest.TestCase):
     def test_readonly_feedback_is_independent_of_lease_and_hand_reset(self):
         import rclpy
@@ -40,9 +55,6 @@ class PublicExecutionTests(unittest.TestCase):
         base = TracerOdometry(start_ns * 1e-9, (1., 2., .1), (.25, -.1), start_ns * 1e-9 - .01)
         host.base.odometry.append(base)
         can.latest.return_value = base.can_stamp, base.velocity
-        status = STATUS.replace('hand_reset=1', 'hand_reset=0').replace('state=3', 'state=1').replace(
-            'write_enable=1', 'write_enable=0')
-
         with patch.object(host, 'execution_state_pub') as publisher:
             def read_state():
                 host._device_report()
@@ -60,17 +72,18 @@ class PublicExecutionTests(unittest.TestCase):
 
             for i, angle in enumerate((.1, .12)):
                 ns = start_ns + i * 20_000_000
-                q48 = ','.join([str(angle)] + ['0'] * 47)
-                host.observer.observe(f'{status} arm_observation=1 rt_session=1 writer=2 rt_ns={ns} '
-                                      f'bridge_ns={ns} rt_age_ns=0 upstream_stamp_ns=0 hand_pose=1 q48={q48}',
-                                      ns, time.monotonic())
+                speeds = [i + .25] + [0.] * 6 + [2.5] + [0.] * 10 + [math.nan] * 30
+                msg = rt_feedback(host.device, ns, hand_reset=False, state=1, write_enable=False,
+                                  positions=[angle] + [0.] * 47, velocities=speeds)
+                host.observer.observe(msg, ns, time.monotonic())
                 state = read_state()
-                self.assertAlmostEqual(state.joints.position[state.joints.name.index('left_joint1')], angle)
+                self.assertAlmostEqual(host.observer.sample.observed_positions['left_joint1'], angle)
+                self.assertFalse(state.joints.position)
                 self.assertIn('base', state.feedback_sources)
                 self.assertAlmostEqual(seconds(state.feedback_stamp), ns * 1e-9, places=5)
-                if i == 0:
-                    self.assertFalse(state.joints.velocity)
-            self.assertAlmostEqual(state.joints.velocity[state.joints.name.index('left_joint1')], 1.)
+                self.assertAlmostEqual(host.observer.sample.velocities['left_joint1'], i + .25)
+                self.assertAlmostEqual(host.observer.sample.velocities['right_joint1'], 2.5)
+            self.assertNotIn('right_thumb_tip', host.observer.sample.velocities)
             self.assertFalse(state.lease_active)
             self.assertIsNone(host.command_pub)
             with self.assertRaisesRegex(ValueError, 'PREPARE_REQUIRES_CLEAN_DISARMED'):
@@ -97,24 +110,20 @@ class PublicExecutionTests(unittest.TestCase):
 
     def attach_memory_rt(self, host):
         """Supply stationary S600 samples and consume every write in memory."""
-        from std_msgs.msg import String
         host.real_session.send = lambda *args, **kwargs: host.get_clock().now().nanoseconds
-        q48 = ','.join(['0'] * 14 + ['-0.2'] + ['0'] * 33)
-        arm = ','.join(['0'] * 14)
-        gains = ','.join(['300'] * 14)
 
         def observe():
             ns = host.get_clock().now().nanoseconds
-            fields = STATUS.replace('arm_mode=0', 'arm_mode=2')
-            host._observe_status(String(data=f'{fields} arm_observation=1 rt_session=1 writer=2 rt_ns={ns} '
-                f'bridge_ns={ns} rt_age_ns=0 upstream_stamp_ns={ns} arm_csp_mask=16383 hand_pose=1 '
-                f'q48={q48} csp_reference={arm} drive_csp_kp={gains}'))
+            host._observe_feedback(rt_feedback(host.device, ns, positions=[0.] * 14 + [-.2] + [0.] * 33,
+                                               csp_reference=[0.] * 14 + [-.2] + [0.] * 3))
 
         observe()
         sample = host.observer.sample
         host.device.capture(sample.measured)
         host.real_session.identity = sample.identity
-        host.real_session.hold = host.real_session.last_target = dict(sample.reference)
+        host.real_session.hold = host.real_session.last_target = {
+            name: sample.reference[name] for name in host.real_session.names
+        }
         host.real_session.phase = 'holding'
         host.create_timer(.005, observe)
         self.assertFalse(host.enabled)
@@ -164,11 +173,14 @@ class PublicExecutionTests(unittest.TestCase):
                         until(future.done)
                         return future.result()
 
-                    until(lambda: client.state and client.state.joints.velocity and client.leases.service_is_ready())
+                    until(lambda: client.state and 'left_arm' in client.state.feedback_sources
+                          and 'left_arm' not in client.state.missing_feedback_groups
+                          and client.leases.service_is_ready())
                     grant = call(client.leases, Lease.Request(operation='acquire', owner='mpc', resources=list(groups)))
                     self.assertTrue(grant.ok, grant.code)
                     until(lambda: client.state.lease_active)
-                    q = dict(zip(client.state.joints.name, client.state.joints.position))
+                    q = (host.observer.sample.observed_positions if mode == 'real' else
+                         dict(zip(client.state.joints.name, client.state.joints.position)))
                     motion = Motion('probe-1', grant.lease_id, grant.epoch, grant.profile_hash, 'task', 'obs',
                         'joint_target', '', source.get_clock().now().nanoseconds / 1e9, 1., names,
                         tuple(q[n] for n in names), schema_version=2, resource_groups=groups, runtime_mode=mode)
@@ -443,18 +455,12 @@ class Dexbot2ExecutionTests(unittest.TestCase):
 
     def test_rt_acknowledges_previous_write_with_newer_sample_pending(self):
         observer = Dexbot2RtObserver(self.device)
-        q = ','.join(['0'] * 48)
-        arm = ','.join(['0'] * 14)
-
         def report(accepted, upstream, stamp, *, writer=1, enabled=1):
             wall_ns = 1_000_000_000 + stamp
-            message = STATUS.replace('accepted=2 upstream_sample=2',
-                                     f'accepted={accepted} upstream_sample={upstream}')
-            message = message.replace('write_enable=1', f'write_enable={enabled}')
-            observer.observe(f'{message} arm_observation=1 rt_session=1 writer={writer} '
-                             f'rt_ns={stamp} bridge_ns={wall_ns} rt_age_ns=1000 '
-                             f'upstream_stamp_ns={stamp} arm_csp_mask=16383 hand_pose=1 '
-                             f'q48={q} csp_reference={arm}', wall_ns, wall_ns * 1e-9)
+            msg = rt_feedback(self.device, wall_ns - 1000, rt_ns=stamp, writer=writer,
+                              accepted=accepted, upstream_sample=upstream, upstream_stamp_ns=stamp,
+                              write_enable=bool(enabled))
+            observer.observe(msg, wall_ns, wall_ns * 1e-9)
             return observer.sample
 
         self.assertFalse(report(4, 5, 500).acknowledges(500))
@@ -495,8 +501,8 @@ class Dexbot2ExecutionTests(unittest.TestCase):
     def test_rt_ack_is_consumed_between_control_ticks(self):
         outlet, mark = self.base_ack_outlet(1.02171)
         status = SimpleNamespace(data='matched RT report')
-        Dexbot2Real._observe_status(outlet, status)
-        Dexbot2Real._observe_status(outlet, status)
+        Dexbot2Real._observe_feedback(outlet, status)
+        Dexbot2Real._observe_feedback(outlet, status)
         Dexbot2Real._watch_base_ack(outlet, outlet.observer.sample, 1.03816)
         outlet.base.command.assert_called_once_with((.02, 0.))
         outlet.base.pub.publish.assert_called_once_with(outlet.base.command.return_value)
@@ -511,7 +517,7 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         original = outlet.engine.active
         outlet.engine.active = SimpleNamespace(lease_id=original.lease_id, epoch=original.epoch,
                                                base_velocity=(0., 0.))
-        Dexbot2Real._observe_status(outlet, SimpleNamespace(data='late receipt of original frame'))
+        Dexbot2Real._observe_feedback(outlet, SimpleNamespace(data='late receipt of original frame'))
         outlet.base.pub.publish.assert_not_called()
         outlet._rt_receipt.assert_not_called()
         self.assertIsNone(outlet.engine.applied)
@@ -521,7 +527,7 @@ class Dexbot2ExecutionTests(unittest.TestCase):
     def test_base_deadline_is_checked_after_preparing_the_device_command(self):
         outlet, _ = self.base_ack_outlet(1.02171)
         outlet._now = Mock(side_effect=(1.02171, 1.02824))
-        Dexbot2Real._observe_status(outlet, SimpleNamespace(data='matched RT report'))
+        Dexbot2Real._observe_feedback(outlet, SimpleNamespace(data='matched RT report'))
         outlet.base.command.assert_called_once()
         outlet.base.pub.publish.assert_not_called()
         outlet._abort.assert_called_once_with('DEXBOT2_RT_ACCEPTANCE_TIMEOUT')
@@ -554,7 +560,7 @@ class Dexbot2ExecutionTests(unittest.TestCase):
                     outlet.base.latest.return_value = None
                 else:
                     outlet.real_session._check_csp.side_effect = ValueError(failure)
-                Dexbot2Real._observe_status(outlet, SimpleNamespace(data='matched RT report'))
+                Dexbot2Real._observe_feedback(outlet, SimpleNamespace(data='matched RT report'))
                 outlet.base.pub.publish.assert_not_called()
                 outlet._abort.assert_called_once_with(failure)
 
@@ -564,7 +570,7 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         previous = outlet.pending_base[1]
         outlet.engine.stream_state.active = SimpleNamespace(lease_id=previous.lease_id, epoch=previous.epoch,
                                                            base_velocity=(0., 0.))
-        Dexbot2Real._observe_status(outlet, SimpleNamespace(data='late acknowledgement for old motion'))
+        Dexbot2Real._observe_feedback(outlet, SimpleNamespace(data='late acknowledgement for old motion'))
         self.assertIsNone(outlet.pending_base)
         self.assertIsNone(outlet.engine.applied)
         outlet.base.pub.publish.assert_not_called()
@@ -668,7 +674,7 @@ class Dexbot2ExecutionTests(unittest.TestCase):
     def test_missing_rt_ack_still_expires_in_watchdog(self):
         outlet, mark = self.base_ack_outlet(1.02171)
         outlet.observer.sample.accepted_stamp_ns = mark - 1
-        Dexbot2Real._observe_status(outlet, SimpleNamespace(data='older RT report'))
+        Dexbot2Real._observe_feedback(outlet, SimpleNamespace(data='older RT report'))
         outlet.base.pub.publish.assert_not_called()
         with self.assertRaisesRegex(ValueError, 'DEXBOT2_RT_ACCEPTANCE_TIMEOUT'):
             Dexbot2Real._watch_base_ack(outlet, outlet.observer.sample, 1.02824)
@@ -741,13 +747,8 @@ class Dexbot2ExecutionTests(unittest.TestCase):
 
     def test_rt_age_budget_includes_time_already_spent_in_transit(self):
         observer = Dexbot2RtObserver(self.device)
-        q = ','.join(['0'] * 48)
-        arm = ','.join(['0'] * 14)
-        report = STATUS.replace('state=3', 'state=1').replace('write_enable=1', 'write_enable=0')
-        observer.observe(f'{report} arm_observation=1 rt_session=1 writer=1 rt_ns=1000 '
-                         f'bridge_ns=1000000000 rt_age_ns=30000000 upstream_stamp_ns=0 '
-                         f'arm_csp_mask=16383 hand_pose=1 drive_csp_kp={arm} q48={q} csp_reference={arm}',
-                         1_150_000_000, 10.)
+        msg = rt_feedback(self.device, 970_000_000, rt_ns=1000, state=1, write_enable=False)
+        observer.observe(msg, 1_150_000_000, 10.)
         self.assertIsNotNone(observer.latest(10.019))
         expired = observer.latest(10.021)
         self.assertIsNone(expired)

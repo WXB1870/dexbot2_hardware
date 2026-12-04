@@ -15,14 +15,13 @@ from geometry_msgs.msg import Transform, Twist, Vector3Stamped
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
-from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from trajectory_msgs.msg import JointTrajectoryPoint, MultiDOFJointTrajectory, MultiDOFJointTrajectoryPoint
 
 from bindu_interfaces.msg import MotionCommand, VRInput
 from bindu_interfaces.srv import GripperControl, Lease, SubmitMotion
-from soem_shm_control.msg import RobotCommand
+from soem_shm_control.msg import RobotCommand, RobotFeedback
 
 
 class Probe(Node):
@@ -74,8 +73,9 @@ class Probe(Node):
         self.vr = self.create_publisher(VRInput, 'teleop/vr/input', 5)
         self.create_subscription(String, '/dexbot2_real/state', self.on_state,
                                  QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.create_subscription(JointState, '/robot/joint_states',
-                                 lambda msg: self.positions.append(list(msg.position)), qos_profile_sensor_data)
+        self.create_subscription(RobotFeedback, '/robot/feedback',
+                                 lambda msg: self.positions.append(list(msg.joints.position)) if msg.joints.name else None,
+                                 qos_profile_sensor_data)
         self.create_subscription(RobotCommand, self.topic, self.on_command, qos_profile_sensor_data)
         self.create_timer(.02, self.emit)
 

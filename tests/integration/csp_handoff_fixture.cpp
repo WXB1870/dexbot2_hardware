@@ -31,6 +31,7 @@ int main(int argc, char **argv) try {
     Feedback fb{};
     fb.session = shm.session;
     fb.ready = fb.hand_reset_ready = 1;
+    fb.velocity_mask = (uint64_t{1} << HAND_BEGIN) - 1;
     fb.wkc = fb.expected_wkc = 60;
     fb.position[14] = -.2;
     fb.command = fb.position;
@@ -53,6 +54,7 @@ int main(int argc, char **argv) try {
         }
         if (gate.state == State::Active && !break_stream && coherent && !packet.enable)
             gate = Gate{};
+        const auto previous_position = fb.position;
         gate.tick(now, fb.session, coherent && !break_stream ? &packet : nullptr, fb.position, limits, true);
         if (gate.state == State::Fault && gate.error == Error::Timeout) {
             std::printf("WATCHDOG_TIMEOUT received_age_ns=%llu\n",
@@ -67,7 +69,8 @@ int main(int argc, char **argv) try {
                 fb.arm_kp.fill(300.);
                 if (load) bias = std::min(.018, bias + .00025);
                 for (std::size_t i = 0; i < ARM_N; ++i) {
-                    fb.command[i] += std::clamp(gate.accepted.position[i] - fb.command[i], -.0005, .0005);
+                    // Span several bridge samples so the recorder sees moving feedback.
+                    fb.command[i] += std::clamp(gate.accepted.position[i] - fb.command[i], -.00005, .00005);
                     fb.position[i] = fb.command[i] - ((i == 0 || i == 7) ? bias : 0.);
                 }
             }
@@ -86,6 +89,8 @@ int main(int argc, char **argv) try {
         fb.error = uint64_t(gate.error);
         fb.timestamp_ns = now;
         ++fb.cycle_count;
+        for (std::size_t i = 0; i < HAND_BEGIN; ++i)
+            fb.velocity[i] = (fb.position[i] - previous_position[i]) * 1000.;
         shm.feedback.write(fb);
         next += std::chrono::milliseconds(1);
         std::this_thread::sleep_until(next);

@@ -18,6 +18,5 @@ setup(
     entry_points={'console_scripts': [
         'dexbot2_real = dexbot2_hardware.outlet:main',
         'dexbot2_sim = dexbot2_hardware.simulation:main',
-        'soem_joint_feedback = dexbot2_hardware.feedback:main',
     ]},
 )

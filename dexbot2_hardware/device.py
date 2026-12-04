@@ -16,7 +16,6 @@ class SoemFeedbackGate:
         self.status_healthy = False
         self.sample = None
         self.last_stamp = 0.
-        self.last_published_stamp = 0.
 
     def observe_status(self, report, received_at):
         self.status_healthy = False
@@ -71,14 +70,6 @@ class SoemFeedbackGate:
                 stamp - now > self.future_tolerance):
             return None
         return stamp, positions
-
-    def take(self, now):
-        sample = self.latest(now)
-        if sample is None or sample[0] <= self.last_published_stamp:
-            return None
-        self.last_published_stamp = sample[0]
-        return sample
-
 
 @dataclass(frozen=True)
 class Dexbot2Status:
@@ -157,7 +148,6 @@ class Dexbot2Device:
 @dataclass(frozen=True)
 class Dexbot2RtFeedback:
     stamp: float
-    measured_at: float
     rt_ns: int
     identity: tuple
     upstream_stamp_ns: int
@@ -171,6 +161,10 @@ class Dexbot2RtFeedback:
     observed_positions: dict | None
     reference: dict | None
     velocities: dict = field(default_factory=dict)
+
+    @property
+    def measured_at(self):
+        return self.stamp
 
     @property
     def positions(self):
@@ -189,91 +183,73 @@ class Dexbot2RtObserver:
         self.sample = None
         self.expires_at = 0.
         self.age_limit = device.gate.max_age
-        arm_channels = device.mapping.channels[:14]
-        self.arm_layout = {name: (arm_channels.index(channel), scale, offset)
-                           for name, (channel, scale, offset) in device.mapping.transforms.items()
-                           if name in device.arm_names}
-        body_channels = device.mapping.channels[14:18]
-        self.waist_layout = {name: (body_channels.index(channel), scale, offset)
-                             for name, (channel, scale, offset) in device.mapping.transforms.items()
-                             if name in device.waist_names}
+        self.channels = device.mapping.channels
+        self.reference_layout = {
+            name: (self.channels.index(channel), scale, offset)
+            for name, (channel, scale, offset) in device.mapping.transforms.items()
+        }
 
-    def observe(self, report, wall_ns, mono):
-        self.device.gate.observe_status(report, mono)
-        fields = self.device.gate.status
-        if fields.get('arm_observation') != '1':
+    def observe(self, msg, wall_ns, mono):
+        if not msg.alive:
             self.sample = None
             return
-        status = Dexbot2Status.parse(fields)
-        rt_ns, session, writer, bridge_ns, rt_age_ns, upstream_stamp_ns = (
-            int(fields[name]) for name in ('rt_ns', 'rt_session', 'writer', 'bridge_ns',
-                                           'rt_age_ns', 'upstream_stamp_ns'))
-        age = (wall_ns - bridge_ns) * 1e-9
-        if min(rt_ns, session, writer, bridge_ns) <= 0 or not -.1 <= age <= self.age_limit:
-            raise ValueError('DEXBOT2_RT_OBSERVATION_CLOCK')
-        identity = session, writer
+        stamp = msg.joints.header.stamp
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        age = (wall_ns - stamp_ns) * 1e-9
+        if not -.1 <= age <= self.age_limit:
+            raise ValueError('DEXBOT2_RT_OBSERVATION_STALE')
+        identity = msg.session, msg.writer
         previous = self.sample
         if previous is not None and previous.identity != identity:
             previous = None
+        status = Dexbot2Status(msg.state, msg.accepted, msg.upstream_sample, msg.arm_mode,
+                               msg.write_enable, msg.error, False, msg.hand_reset)
         if previous is not None:
-            if rt_ns < previous.rt_ns:
+            if msg.rt_ns < previous.rt_ns:
                 raise ValueError('DEXBOT2_RT_OBSERVATION_ORDER')
-            if rt_ns == previous.rt_ns:
+            if msg.rt_ns == previous.rt_ns:
                 if not status.write_enable and previous.status.write_enable:
                     self.sample = replace(previous, status=status, accepted_stamp_ns=0)
                 return
-        accepted_stamp_ns = 0
-        if status.write_enable == 1 and status.accepted:
+
+        accepted_stamp = 0
+        if status.write_enable and status.accepted:
             if status.accepted == status.upstream_sample:
-                accepted_stamp_ns = upstream_stamp_ns
+                accepted_stamp = msg.upstream_stamp_ns
             elif previous is not None and previous.status.write_enable and status.accepted >= previous.status.accepted:
-                # The bridge can report a newer write alongside this RT cycle.
-                # A previously observed sequence supplies a lower bound on the applied stamp.
-                accepted_stamp_ns = previous.accepted_stamp_ns
+                # The current bridge write can be newer than the frame RT accepted.
+                accepted_stamp = previous.accepted_stamp_ns
                 if 0 < previous.status.upstream_sample <= status.accepted:
-                    accepted_stamp_ns = max(accepted_stamp_ns, previous.upstream_stamp_ns)
-        measured = positions = reference = drive_csp_kp = None
-        csp_mask = 0
-        total_age = rt_age_ns * 1e-9 + max(age, 0.)
-        control_ready = self.device.gate.status_healthy and status.hand_reset
-        # The paired bridge emits q48 only for a coherent, measured frame.
-        if control_ready or (fields.get('alive') == '1' and fields.get('ready') == '1' and 'q48' in fields):
-            if not 0 <= total_age <= self.age_limit:
-                raise ValueError('DEXBOT2_RT_OBSERVATION_STALE')
-            q = tuple(map(float, fields['q48'].split(',')))
-            if len(q) != len(self.device.mapping.channels):
+                    accepted_stamp = max(accepted_stamp, previous.upstream_stamp_ns)
+
+        measured = positions = reference = gains = None
+        velocities = {}
+        if msg.joints.name:
+            if tuple(msg.joints.name) != tuple(self.channels):
                 raise ValueError('DEXBOT2_RT_OBSERVATION_LAYOUT')
-            raw = dict(zip(self.device.mapping.channels, q))
+            raw = dict(zip(self.channels, msg.joints.position, strict=True))
             positions = self.device.model_positions(raw)
-            if control_ready:
+            velocities = {
+                name: msg.joints.velocity[i] / scale
+                for name, (i, scale, _) in self.reference_layout.items()
+                if i < len(msg.joints.velocity) and math.isfinite(msg.joints.velocity[i])
+            }
+            if 'datui_joint' in velocities:
+                velocities['xiaotui_joint'] = -.5 * velocities['datui_joint']
+            if msg.ready and not msg.error and not msg.hand_held_mask and msg.hand_reset:
                 measured = raw
-        if control_ready:
-            r = tuple(map(float, fields['csp_reference'].split(',')))
-            if len(r) != 14:
-                raise ValueError('DEXBOT2_RT_OBSERVATION_LAYOUT')
-            reference = {n: (r[i]-offset)/scale for n, (i, scale, offset) in self.arm_layout.items()}
-            if not all(math.isfinite(v) for v in reference.values()):
-                raise ValueError('DEXBOT2_RT_REFERENCE_INVALID')
-            if 'body_reference' in fields:
-                body = tuple(map(float, fields['body_reference'].split(',')))
-                if len(body) == 4:
-                    reference.update({n: (body[i]-offset)/scale for n, (i, scale, offset) in self.waist_layout.items()
-                                      if math.isfinite(body[i])})
-            csp_mask = int(fields['arm_csp_mask'])
-            if 'drive_csp_kp' in fields:
-                drive_csp_kp = tuple(map(float, fields['drive_csp_kp'].split(',')))
-                if len(drive_csp_kp) != 14 or not all(0 <= kp <= 300 for kp in drive_csp_kp):
-                    raise ValueError('DEXBOT2_RT_CSP_GAIN_INVALID')
-        right_hand = (tuple(int(fields['hand_r_' + key]) for key in ('action', 'phase', 'result'))
-                      if 'hand_r_action' in fields else None)
-        dt = (rt_ns - previous.rt_ns) * 1e-9 if previous is not None else 0.
-        velocities = ({n: (p - previous.observed_positions[n]) / dt for n, p in positions.items()}
-                      if 0. < dt <= self.age_limit and positions and previous.observed_positions else {})
-        self.sample = Dexbot2RtFeedback(bridge_ns * 1e-9, (bridge_ns - rt_age_ns) * 1e-9,
-                                       rt_ns, identity, upstream_stamp_ns, accepted_stamp_ns,
-                                       csp_mask, drive_csp_kp, status, fields['hand_pose'] == '1',
-                                       right_hand, measured, positions, reference, velocities)
-        self.expires_at = mono + self.age_limit - total_age
+                reference = {
+                    name: (msg.csp_reference[i] - offset) / scale
+                    for name, (i, scale, offset) in self.reference_layout.items()
+                    if i < len(msg.csp_reference) and math.isfinite(msg.csp_reference[i])
+                }
+                gains = tuple(msg.drive_csp_kp) or None
+
+        self.sample = Dexbot2RtFeedback(stamp_ns * 1e-9, msg.rt_ns, identity,
+                                       msg.upstream_stamp_ns, accepted_stamp, msg.arm_csp_mask,
+                                       gains, status, msg.hand_pose, tuple(msg.right_hand),
+                                       measured, positions, reference, velocities)
+        self.expires_at = mono + self.age_limit - max(age, 0.)
 
     def latest(self, mono):
         if self.sample is not None and mono <= self.expires_at:

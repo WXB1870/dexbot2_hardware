@@ -205,7 +205,8 @@ class Dexbot2Node(Node):
         self.command_topic = namespace + '/joint_position_command'
         self.status_topic = namespace + '/shm_status'
 
-        self.create_subscription(String, self.status_topic, self._observe_status, 1)
+        if runtime_mode != 'real':
+            self.create_subscription(String, self.status_topic, self._observe_status, 1)
         if 'teleop' in self.local_sources:
             if not self.robot.single_arm_configs:
                 raise ValueError('DEXBOT2_TELEOP_CONFIG_REQUIRED')
@@ -272,16 +273,16 @@ class Dexbot2Node(Node):
         self.phase, self.reason = 'active', ''
 
     def _advance_source(self, feedback, now, monotonic_now):
-        if self.execution.expired(monotonic_now):
-            raise ValueError('DEXBOT2_SOURCE_INTERRUPTED')
         source = self.teleop if self.execution.mode == 'teleop' else self.mpc
         source.tick(self.execution, feedback, now, monotonic_now)
+        if self.execution.last_progress != monotonic_now and self.execution.expired(monotonic_now):
+            raise ValueError('DEXBOT2_SOURCE_INTERRUPTED')
 
     def _publish_target(self, reference):
         self._publish(self.device.encode(reference))
 
     def _publish(self, positions, *, arm_mode=0, kp=None, hand_action=(0, 0), valid_until=None):
-        if self.count_publishers(self.command_topic) != 1 or self.command_pub.get_subscription_count() == 0:
+        if self.command_pub.get_subscription_count() == 0:
             raise RuntimeError('DEXBOT2_COMMAND_GRAPH_CHANGED')
         now_ns = self.get_clock().now().nanoseconds
         if now_ns <= self.last_stamp_ns:
@@ -393,7 +394,12 @@ class Dexbot2Real(Dexbot2Node):
         self.mpc_reference = None
         self.reference_after = self.mpc_selected_at = self.hand_request_after = 0.
         mpc_enabled = 'mpc' in self.local_sources
+        from soem_shm_control.msg import RobotFeedback
+
         self.observer = Dexbot2RtObserver(self.device)
+        self.feedback_topic = '/robot/feedback'
+        self.create_subscription(RobotFeedback, self.feedback_topic, self._observe_feedback,
+                                 QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
         hand_release = self.declare_parameter('right_hand_release_rad', [], descriptor=ParameterDescriptor(
             read_only=True, dynamic_typing=True)).value
         self.real_session = Dexbot2RealSession(
@@ -492,9 +498,9 @@ class Dexbot2Real(Dexbot2Node):
             else:
                 self.reason = str(exc)
 
-    def _observe_status(self, msg):
+    def _observe_feedback(self, msg):
         try:
-            self.observer.observe(msg.data, self.get_clock().now().nanoseconds, time.monotonic())
+            self.observer.observe(msg, self.get_clock().now().nanoseconds, time.monotonic())
         except (KeyError, ValueError) as exc:
             self.observer.sample = None
             if self.command_pub is not None:
@@ -572,13 +578,8 @@ class Dexbot2Real(Dexbot2Node):
                 raise ValueError('DEXBOT2_TRACER_STOP_UNCONFIRMED')
             if self.count_publishers(self.command_topic):
                 raise ValueError('DEXBOT2_EXISTING_COMMAND_PUBLISHER')
-            status_sources = self.get_publishers_info_by_topic(self.status_topic)
-            receivers = self.get_subscriptions_info_by_topic(self.command_topic)
-            if (len(status_sources) != 1 or status_sources[0].node_name != 'soem_shm_bridge' or
-                    sum((n.node_name, n.node_namespace) ==
-                        (status_sources[0].node_name, status_sources[0].node_namespace) for n in receivers) != 1):
-                endpoints = [(n.node_name, n.node_namespace) for n in status_sources + receivers]
-                raise ValueError('DEXBOT2_EXPECTED_S600_BRIDGE:' + repr(endpoints))
+            if self.count_publishers(self.feedback_topic) != 1:
+                raise ValueError('DEXBOT2_EXPECTED_S600_FEEDBACK_PUBLISHER')
             self._claim_command()
             try:
                 self.real_session.prepare(sample, mono)
@@ -1035,7 +1036,7 @@ class Dexbot2Real(Dexbot2Node):
         reference = self.engine.reference
         positions = dict(zip(self.engine.reference_names, reference.q)) if reference is not None else {}
         state = execution_state(self.engine, now, self.instance_id, 'dexbot2', self.last_event,
-                                source_stamps=stamps, reference=positions, feedback=fb)
+                                source_stamps=stamps, reference=positions, feedback=fb, include_joints=False)
         self.execution_state_pub.publish(state)
         report = {'base_phase': self.base.phase} if self.base is not None else {}
         stop = self.stop_status()
