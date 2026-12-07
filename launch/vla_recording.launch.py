@@ -16,9 +16,9 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('output', default_value=str(Path.home() / 'dexbot2-vla-runs')),
         Node(package='v4l2_camera', executable='v4l2_camera_node', namespace='dexbot2_vla_camera',
-             name='d455_color', output='screen', parameters=[{
-                 'video_device': '/dev/v4l/by-path/platform-3610000.usb-usb-0:3.4.2:1.3-video-index0',
-                 'camera_frame_id': 'dexbot2_d455_color',
+             name='d435i_color', output='screen', parameters=[{
+                 'video_device': '/dev/v4l/by-path/platform-3610000.usb-usb-0:3.4.4.3:1.3-video-index0',
+                 'camera_frame_id': 'dexbot2_d435i_color',
                  'pixel_format': 'YUYV', 'image_size': [640, 480],
              }]),
         Node(package='bindu_runtime', executable='recorder', namespace='dexbot2_vla', output='screen',

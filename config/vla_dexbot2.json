@@ -4,7 +4,7 @@
   "views": {
     "primary": {
       "topic": "/dexbot2_vla_camera/image_raw/compressed",
-      "frame_id": "dexbot2_d455_color"
+      "frame_id": "dexbot2_d435i_color"
     }
   },
   "frequency_hz": 10,
