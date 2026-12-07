@@ -1,0 +1,13 @@
+{
+  "instruction": "Dexbot-2 双臂示教（待填写具体任务）",
+  "groups": ["left_arm", "right_arm"],
+  "views": {
+    "primary": {
+      "topic": "/dexbot2_vla_camera/image_raw/compressed",
+      "frame_id": "dexbot2_d455_color"
+    }
+  },
+  "frequency_hz": 10,
+  "max_observation_age_ms": 100,
+  "max_source_skew_ms": 50
+}
