@@ -220,6 +220,13 @@
     <child link="left_hand" />
     <axis xyz="0 0 0" />
   </joint>
+  <!-- Palm centers from the CAD hand mounts and palm collision origins. -->
+  <link name="left_palm_center" />
+  <joint name="left_palm_center_joint" type="fixed">
+    <origin xyz="-0.00317 0 0.0572576" rpy="0 0 3.14159265359" />
+    <parent link="left_link7" />
+    <child link="left_palm_center" />
+  </joint>
   <link name="right_arm_base_link">
     <inertial>
       <origin xyz="-0.118226635856031 -5.22726654996764E-15 1.24357615763567" rpy="0 0 0" />
@@ -337,6 +344,12 @@
     <parent link="right_link7" />
     <child link="right_hand" />
     <axis xyz="0 0 0" />
+  </joint>
+  <link name="right_palm_center" />
+  <joint name="right_palm_center_joint" type="fixed">
+    <origin xyz="0.006 0 0.0572576" rpy="0 0 0" />
+    <parent link="right_link7" />
+    <child link="right_palm_center" />
   </joint>
   <joint name="left_arm_mount_joint" type="fixed">
     <origin xyz="0 0.878999999999957 0" rpy="1.570796326794897 1.570796326794897 0" />

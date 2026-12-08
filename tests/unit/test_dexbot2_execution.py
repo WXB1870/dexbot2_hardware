@@ -339,6 +339,21 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         self.assertEqual((self.sent[-1][0], self.sent[-1][7]), (.15, -.1))
         self.assertEqual(len(self.sent), 3)
 
+    def test_simulated_teleop_can_advance_on_the_same_fresh_observation(self):
+        session = self.execution.begin('teleop', self.capture(1., 0.).positions, 1., 10.)
+        self.assertTrue(self.execution.submit_teleop(
+            session, {'left_joint1': .01}, 1.02, 1.09, 1.03, 10.03))
+        self.assertFalse(self.execution.submit_teleop(
+            session, {'left_joint1': .02}, 1.02, 1.09, 1.04, 10.04))
+        self.assertTrue(self.execution.submit_teleop(
+            session, {'left_joint1': .02}, 1.02, 1.09, 1.05, 10.05, reuse_observation=True))
+        self.assertFalse(self.execution.submit_teleop(
+            session, {'left_joint1': .03}, 1.01, 1.09, 1.06, 10.06, reuse_observation=True))
+        self.assertFalse(self.execution.submit_teleop(
+            session, {'left_joint1': .03}, 1.02, 1.09, 1.09, 10.09, reuse_observation=True))
+        self.assertEqual(self.execution.last_observed, 1.02)
+        self.assertEqual(self.sent[-1][0], .02)
+
     def test_rt_fault_is_reported_even_when_feedback_is_invalidated(self):
         self.capture(1., .1)
         fault = STATUS.replace('error=0', 'error=2').replace('state=3', 'state=4')
@@ -544,6 +559,9 @@ class Dexbot2ExecutionTests(unittest.TestCase):
         positions = dict.fromkeys(self.execution.arm_names, .1)
         session = self.execution.begin('teleop', positions, 1., 10.)
         self.assertTrue(self.execution.submit_teleop(session, positions, 1.0625, 1.125, 1.0625, 10.0625))
+        self.assertFalse(self.execution.submit_teleop(
+            session, positions, 1.0625, 1.125, 1.07, 10.07, reuse_observation=True))
+        engine.submit.assert_called_once()
         motion, _ = engine.submit.call_args.args
         self.assertEqual(decode_motion(outlet.accepted_pub.publish.call_args.args[0]), motion)
 

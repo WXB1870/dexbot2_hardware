@@ -12,7 +12,7 @@
       "left": "teleop_dexbot2_left.json",
       "right": "teleop_dexbot2_right.json"
     },
-    "tool": null
+    "tool": "teleop_dexbot2_bimanual.json"
   },
   "position_mapping": "position_mapping_dexbot2.json"
 }

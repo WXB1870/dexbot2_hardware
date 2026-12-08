@@ -49,13 +49,13 @@ class Dexbot2Executor(StreamingExecutor):
     def prepare_path(self, motion, now):
         if motion.mode not in ('joint_target', 'whole_body_target'):
             return super().prepare_path(motion, now)
+        if self.io.requested not in ('mpc', 'mpc_fixed'):
+            return self.teleop_path(motion.names, motion.positions, now,
+                                    recovery=self.io.requested == 'teleop_recovery')
         previous = self.applied
         if self.active is not None and motion.positions == self.active.positions:
             return self.path
         initial = self.initial_reference(motion.names, now)
-        if self.io.requested not in ('mpc', 'mpc_fixed'):
-            return PreparedSegment.stream_target(self.profile, motion.names, initial, motion.positions, now)
-
         # As in Snowbot, use committed goals at source time and reserve speed
         # for catching up. The current curve's derivative carries continuity.
         hint = (0.,) * len(motion.names)
@@ -70,6 +70,17 @@ class Dexbot2Executor(StreamingExecutor):
                     estimate = speed + weight * (trend - speed)
                     hint.append(0. if goal == prior else max(-cap, min(cap, estimate)))
         return PreparedSegment.tracking_target(self.profile, motion.names, initial, motion.positions, hint, now)
+
+    def teleop_path(self, names, positions, now, *, recovery=False):
+        if self.active is not None and positions == self.active.positions:
+            return self.path
+        profile = self.profile
+        if recovery:
+            cap = self.io.teleop.config['collision_recovery']['max_joint_speed_rad_s']
+            dynamics = {n: {**profile.joint_dynamics.get(n, {}), 'velocity': min(cap, profile.speed(n))}
+                        for n in names}
+            profile = replace(profile, joint_dynamics={**profile.joint_dynamics, **dynamics})
+        return PreparedSegment.stream_target(profile, names, self.initial_reference(names, now), positions, now)
 
 
 class Dexbot2Execution:
@@ -116,18 +127,26 @@ class Dexbot2Execution:
         return (self.mode is not None and
                 monotonic_now - self.last_progress > self.profile.max_tick_gap)
 
-    def _current(self, session, source, observed, valid_until, now, monotonic_now):
+    def _current(self, session, source, observed, valid_until, now, monotonic_now, *, reuse_observation=False):
+        same_observation = reuse_observation and self.engine is None and observed == self.last_observed
         return (session == self.active_epoch and self.mode == source and
-                self.last_observed < observed <= now < valid_until and
+                (same_observation or self.last_observed < observed) and observed <= now < valid_until and
                 not self.expired(monotonic_now))
 
-    def submit_teleop(self, session, target, observed, valid_until, now, monotonic_now):
-        if not self._current(session, 'teleop', observed, valid_until, now, monotonic_now):
+    def submit_teleop(self, session, target, observed, valid_until, now, monotonic_now, *, reuse_observation=False):
+        if not self._current(session, 'teleop', observed, valid_until, now, monotonic_now,
+                             reuse_observation=reuse_observation):
             return False
         if not target or not target.keys() <= self.reference.keys():
             raise ValueError('DEXBOT2_TELEOP_JOINTS')
         reference = {**self.reference, **target}
         return self._submit(reference, observed, valid_until, now, monotonic_now)
+
+    def preview_teleop(self, now, *, recovery=False):
+        if self.engine is None:
+            return None
+        return lambda target: (self.engine.teleop_path(self.arm_names,
+                               tuple(target[n] for n in self.arm_names), now, recovery=recovery), now)
 
     def submit_mpc(self, session, velocities, observed, valid_until, now, monotonic_now, *,
                    base_velocity=None, hold=False):
@@ -256,9 +275,15 @@ class Dexbot2Node(Node):
     def _ready(self, now, feedback):
         if self.requested == 'teleop':
             if self.teleop is None:
-                from .sources import Dexbot2Teleop
-                self.teleop = Dexbot2Teleop(self.robot.single_arm_configs)
+                if self.robot.tool_config is None:
+                    from .sources import Dexbot2Teleop
+                    self.teleop = Dexbot2Teleop(self.robot.single_arm_configs)
+                else:
+                    from .teleop import Dexbot2BimanualTeleop
+                    self.teleop = Dexbot2BimanualTeleop(self.robot, simulation=self.runtime_mode == 'simulation')
             self.teleop.frames = self.frames
+            if self.robot.tool_config is not None:
+                return self.teleop.ready(now, feedback)
             return self.teleop.ready(now)
         if self.mpc is None:
             self.mpc = self._make_mpc(feedback)
@@ -269,17 +294,34 @@ class Dexbot2Node(Node):
         joints = self.mpc.command_joints if mode == 'mpc' else self.execution.arm_names
         self.execution.begin(mode, positions, now, monotonic_now, joints=joints)
         if mode == 'teleop':
-            self.teleop.reset()
+            if self.robot.tool_config is None:
+                self.teleop.reset()
+            else:
+                self.teleop.reset(now)
         self.phase, self.reason = 'active', ''
 
     def _advance_source(self, feedback, now, monotonic_now):
         source = self.teleop if self.execution.mode == 'teleop' else self.mpc
-        source.tick(self.execution, feedback, now, monotonic_now)
+        try:
+            source.tick(self.execution, feedback, now, monotonic_now)
+        except (ValueError, TimeoutError) as exc:
+            if self.execution.mode != 'teleop' or not hasattr(source, 'guard'):
+                raise
+            from .teleop import CollisionCheckTimeout, SelfCollision, TeleopPathBlocked
+            if not isinstance(exc, (CollisionCheckTimeout, SelfCollision, TeleopPathBlocked)):
+                raise
+            source.collision_latched |= isinstance(exc, SelfCollision)
+            source.status = dict(reason=str(exc), motion_limited=True)
+            self._teleop_stop(str(exc), now)
+            return
         if self.execution.last_progress != monotonic_now and self.execution.expired(monotonic_now):
             raise ValueError('DEXBOT2_SOURCE_INTERRUPTED')
 
     def _publish_target(self, reference):
         self._publish(self.device.encode(reference))
+
+    def _teleop_stop(self, reason, now):
+        self._abort(reason)
 
     def _publish(self, positions, *, arm_mode=0, kp=None, hand_action=(0, 0), valid_until=None):
         if self.command_pub.get_subscription_count() == 0:
@@ -348,6 +390,8 @@ class Dexbot2Node(Node):
                       upstream_sample=status.upstream_sample if status else None,
                       write_enable=status.write_enable if status else None)
         report.update(self._device_report())
+        if getattr(self.teleop, 'guard', None) is not None:
+            report.update(teleop=self.teleop.status, collision_latched=self.teleop.collision_latched)
         if report != self.report:
             self.state_pub.publish(String(data=json.dumps(report)))
             self.report = report
@@ -369,6 +413,7 @@ class Dexbot2Real(Dexbot2Node):
         super().__init__('real', limit_mpc_position=self._limit_mpc_position, submit_motion=self._submit_motion)
         self.command_claim = None
         self.pending_base = self.pending_joint_receipt = self.last_receipt_motion = None
+        self.teleop_recovery = None
         self.release_after_stop = False
         self.base_ack_stamp_ns = 0
         readonly = ParameterDescriptor(read_only=True)
@@ -439,6 +484,8 @@ class Dexbot2Real(Dexbot2Node):
         self.accepted_pub = self.create_publisher(MotionCommand, 'execution/accepted', EVENT_QOS)
         self.create_service(Trigger, '~/prepare', self._prepare)
         self.create_service(Trigger, '~/release', lambda request, reply: self._select('release', reply))
+        if 'teleop' in self.local_sources and self.robot.tool_config is not None:
+            self.create_service(Trigger, '~/recover_teleop', self._recover_teleop)
         if hand_release:
             self.create_service(GripperControl, '~/open_right_hand', self._open_right_hand)
 
@@ -636,6 +683,8 @@ class Dexbot2Real(Dexbot2Node):
         return reply
 
     def _acquire(self, owner, resources, now, *, mode='external'):
+        if getattr(getattr(self, 'teleop', None), 'collision_latched', False) and mode != 'teleop_recovery':
+            raise Rejected('DEXBOT2_TELEOP_COLLISION_LATCHED')
         if self.engine.lease_id or self.engine.stopping:
             raise Rejected('BUSY')
         if self.real_session.phase != 'holding' or self.real_session.hand_pending:
@@ -765,6 +814,7 @@ class Dexbot2Real(Dexbot2Node):
         self.pending_base = self.pending_joint_receipt = self.last_receipt_motion = None
         self.base_ack_stamp_ns = 0
         self.requested = self.mpc_reference = None
+        self.teleop_recovery = None
         self.hand_request_after = now
         self.execution.end()
         self._stop_base(now, mono)
@@ -913,10 +963,71 @@ class Dexbot2Real(Dexbot2Node):
             self._stop_base(now, mono)
         self.real_session._release(self.observer.latest(mono), mono)
         self.requested = self.mpc_reference = None
+        self.teleop_recovery = None
         self.execution.end()
         self._clear_mpc()
         self.phase, self.reason = 'releasing', reason
         self.get_logger().warn(reason)
+
+    def _teleop_stop(self, reason, now):
+        self.engine.halt(now, reason)
+        self.reason = reason
+
+    def _recover_teleop(self, request, reply):
+        now, mono = self._now(), time.monotonic()
+        teleop = self.teleop
+        acquired = False
+        try:
+            if not getattr(teleop, 'collision_latched', False):
+                raise Rejected('DEXBOT2_RECOVERY_NO_COLLISION')
+            sample = self.real_session._bound_sample(self.observer.latest(mono))
+            self.real_session._check_csp(sample)
+            geometry = teleop.guard.geometry
+            if (self.real_session.phase == 'holding' and not self.engine.lease_id and not self.engine.stopping
+                    and not geometry.contacts(geometry.vector(sample.positions), depths=False)):
+                teleop.collision_latched = False
+                teleop.status = dict(reason='DEXBOT2_RECOVERY_CLEAR')
+                reply.success, reply.message = True, 'DEXBOT2_RECOVERY_CLEAR'
+                return reply
+            self._acquire('teleop_recovery', (), now, mode='teleop_recovery')
+            acquired = True
+            reference = self._anchor(sample)
+            preview = self.execution.preview_teleop(now, recovery=True)
+            target, contacts = teleop.guard.recover(sample.positions, reference, preview,
+                                                     mono + self.robot.profile.max_tick_gap)
+            segment, _ = preview(target)
+            expires = self.engine.stream_state.expires
+            submitted = self._now()
+            if segment.end >= expires or submitted - now >= self.robot.profile.max_tick_gap:
+                raise Rejected('DEXBOT2_RECOVERY_EXPIRES')
+            # Preserve the checked spline start and configuration at admission.
+            self.execution.begin('teleop', reference, sample.measured_at, mono)
+            if not self.execution.submit_teleop(self.execution.active_epoch, target, now, expires, now, mono):
+                raise Rejected('DEXBOT2_RECOVERY_NOT_SUBMITTED')
+            self.teleop_recovery = (target, segment.end, contacts)
+            self.real_session.phase = self.phase = 'active'
+            reply.success, reply.message = True, 'DEXBOT2_RECOVERY_SUBMITTED'
+        except (KeyError, OSError, ValueError, RuntimeError) as exc:
+            if acquired:
+                self._teleop_stop(str(exc), self._now())
+            reply.success, reply.message = False, str(exc)
+        return reply
+
+    def _advance_teleop_recovery(self, feedback, now):
+        target, end, previous = self.teleop_recovery
+        geometry = self.teleop.guard.geometry
+        contacts = geometry.contacts(geometry.vector(feedback.positions))
+        if (not contacts.keys() <= previous.keys() or
+                any(depth > previous[pair] + 1e-9 for pair, depth in contacts.items())):
+            self._teleop_stop('DEXBOT2_RECOVERY_COLLISION_WORSENED', now)
+            return
+        self.teleop_recovery = (target, end, contacts)
+        if now >= end and max(abs(feedback.positions[n] - q) for n, q in target.items()) <= .001:
+            if contacts:
+                self._teleop_stop('DEXBOT2_RECOVERY_EXIT_NOT_CLEAR', now)
+            else:
+                self.teleop.collision_latched = False
+                self._teleop_stop('DEXBOT2_RECOVERY_CLEAR', now)
 
     def _ready(self, now, feedback):
         mobile = 'base' in self.engine.stream_state.groups
@@ -1009,7 +1120,10 @@ class Dexbot2Real(Dexbot2Node):
                     raise ValueError('DEXBOT2_FIXED_BASE_FEEDBACK_LOST')
                 if not self.base.still(base):
                     raise ValueError('DEXBOT2_FIXED_BASE_MOVED')
-            self._advance_source(feedback, now, monotonic_now)
+            if self.requested == 'teleop_recovery':
+                self._advance_teleop_recovery(feedback, now)
+            else:
+                self._advance_source(feedback, now, monotonic_now)
         self.engine.tick(now)
         if self.release_after_stop and not self.engine.stopping:
             self.release_after_stop = False
