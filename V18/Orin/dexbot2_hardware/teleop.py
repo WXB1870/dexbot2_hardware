@@ -10,6 +10,7 @@ import math
 import multiprocessing
 from pathlib import Path
 import time
+from . import timing_trace
 from .timing_trace import mark
 from .position_loop import close_position_loop
 import warnings
@@ -92,6 +93,7 @@ class TeleopGeometry:
             request.enable_contact = True
             request.num_max_contacts = 100
         self._aabb = None
+        self._guard_work = None
         self._contacts = lru_cache(maxsize=256)(self._compute_contacts)
 
     def enable_aabb_pruning(self, *, cad_pairs=None, exact_gap=0.):
@@ -247,6 +249,8 @@ class TeleopGeometry:
             ids = ids.tolist()
             active = set(exact).difference(ids)
         if ids:
+            if self._guard_work is not None:
+                self._guard_work['hull_queries'] += len(ids)
             if placed:
                 self.pin.updateGeometryPlacements(self.model, self.data, self.outer, self.outer_data)
             else:
@@ -263,6 +267,8 @@ class TeleopGeometry:
         return exact, placed
 
     def _box_gaps(self):
+        if self._guard_work is not None:
+            self._guard_work['box_scans'] += 1
         centers, extents, left, right, padding = self._aabb
         data = self.geometry_data
         # Indexed access avoids copying the entire placement vector on each
@@ -288,6 +294,9 @@ class TeleopGeometry:
     def _aabb_contacts(self, q):
         data = self.geometry_data
         candidates, placed = self._candidates(q)
+        if self._guard_work is not None:
+            self._guard_work['uncached_poses'] += 1
+            self._guard_work['narrow_candidates'] += len(candidates)
         hits = {}
         for i in candidates:
             key = q.take(self._dependencies[self._group[i]]).tobytes() if self._reach is not None else None
@@ -386,6 +395,8 @@ class TeleopGeometry:
             left,right = self.pairs[i][2]
             if moving is not None and not moving[i]:
                 continue
+            if self._guard_work is not None:
+                self._guard_work['clearance_queries'] += 1
             if self._aabb is None or (moving is None and (self._cad_exact is None or i in self._cad_exact)):
                 result = self.pin.computeDistance(self.geometry, self.geometry_data, i)
             else:
@@ -1183,17 +1194,23 @@ class Dexbot2BimanualTeleop:
     def _admit(self, stamp, feedback, reference, target, preview, deadline, **options):
         rt_ns = getattr(feedback, 'rt_ns', None)
         mark('guard_begin', stamp, rt_ns=rt_ns)
+        # Reuse this admission's one end event. No per-point log records.
+        work = (dict(uncached_poses=0, box_scans=0, hull_queries=0,
+                     narrow_candidates=0, clearance_queries=0) if timing_trace._enabled else None)
+        self.guard.geometry._guard_work = work
         start = time.monotonic_ns()
         try:
             result = self.guard.admit(feedback.positions, reference, target, preview, deadline, **options)
         except Exception as exc:
             self.last_guard_ms = (time.monotonic_ns() - start) / 1e6
             mark('guard_end', stamp, rt_ns=rt_ns, duration_ms=self.last_guard_ms,
-                 scale=None, reason=str(exc), exception=type(exc).__name__)
+                 scale=None, reason=str(exc), exception=type(exc).__name__, **(work or {}))
             raise
+        finally:
+            self.guard.geometry._guard_work = None
         self.last_guard_ms = (time.monotonic_ns() - start) / 1e6
         mark('guard_end', stamp, rt_ns=rt_ns, duration_ms=self.last_guard_ms,
-             scale=float(result[1]), reason=result[2])
+             scale=float(result[1]), reason=result[2], **(work or {}))
         return result
 
     def _path_deadline(self, now, mono, expiry, feedback, direct):

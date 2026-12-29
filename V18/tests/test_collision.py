@@ -15,7 +15,8 @@ class GuardTiming(unittest.TestCase):
     def test_timeout_logged_and_propagated(self):
         motion, feedback = Mock(), Mock(rt_ns=234)
         motion.guard.admit.side_effect = CollisionCheckTimeout('timeout')
-        with patch('dexbot2_hardware.teleop.mark') as mark, \
+        with patch('dexbot2_hardware.teleop.timing_trace._enabled', True), \
+                patch('dexbot2_hardware.teleop.mark') as mark, \
                 patch('time.monotonic_ns', side_effect=(100, 21000100)):
             with self.assertRaises(CollisionCheckTimeout):
                 Dexbot2BimanualTeleop._admit(motion, 1., feedback, {}, {}, None, 0.)
@@ -23,6 +24,8 @@ class GuardTiming(unittest.TestCase):
         self.assertEqual(mark.call_args.args[0], 'guard_end')
         self.assertEqual(mark.call_args.kwargs['reason'], 'timeout')
         self.assertEqual(mark.call_args.kwargs['rt_ns'], 234)
+        self.assertEqual(mark.call_args.kwargs['box_scans'], 0)
+        self.assertIsNone(motion.guard.geometry._guard_work)
 
 
 class Collision(unittest.TestCase):
@@ -94,6 +97,24 @@ class Collision(unittest.TestCase):
         with patch.object(g.pin, 'computeDistance', wraps=g.pin.computeDistance) as distance:
             g._candidates(q)
             distance.assert_called_once_with(g.outer, g.outer_data, i)
+
+    def test_admission_counts_use_one_end_event(self):
+        driver = Mock(guard=self.guard)
+        pose = dict.fromkeys(self.g.joints, 0.)
+        feedback = Mock(positions=pose, rt_ns=125)
+        ref = dict.fromkeys(self.guard.names, 0.)
+        self.g._window = None
+        self.g._contacts.cache_clear()
+        with patch('dexbot2_hardware.teleop.timing_trace._enabled', True), \
+                patch('dexbot2_hardware.teleop.mark') as mark:
+            Dexbot2BimanualTeleop._admit(driver,1.,feedback,ref,dict(ref,left_joint1=.1),
+                                         None,StreamProgress(self.cfg),point_reference=ref)
+        self.assertEqual([c.args[0] for c in mark.call_args_list], ['guard_begin','guard_end'])
+        stats = mark.call_args.kwargs
+        self.assertGreater(stats['uncached_poses'], 1)
+        self.assertGreaterEqual(stats['box_scans'], 1)
+        self.assertGreater(stats['hull_queries'], 0)
+        self.assertIsNone(self.g._guard_work)
 
     def test_qp_priority_and_unlisted_contact(self):
         solver = TeleopSolver(self.urdf, self.cfg, self.profile)
