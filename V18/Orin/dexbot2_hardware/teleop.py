@@ -702,7 +702,8 @@ class TeleopCollisionGuard:
         elif clear is not None:
             clear.add(key)
 
-    def _path(self, measured, reference, target, preview, deadline, recovery=None, *, clear=None, lagging=None, midpoint=False):
+    def _path(self, measured, reference, target, preview, deadline, recovery=None, *, clear=None,
+              lagging=None, midpoint=False, point_reference=None):
         step = (self.config['collision_recovery']['joint_sample_step_rad'] if recovery else
                 self.config['collision_joint_step_rad'])
         q = measured.copy()
@@ -727,16 +728,43 @@ class TeleopCollisionGuard:
             self._check(q, deadline, recovery, clear)
             if lagging:
                 lagging.difference_update(recovery.contacts)
-        if segment is None:
-            count = max(1, math.ceil(np.max(np.abs(goal - initial)) / step))
-            if midpoint:
-                count += count % 2
-            points = (initial + i / count * (goal - initial) for i in range(1, count + 1))
-        else:
+        if segment is not None:
             points = self._segment_points(segment, switch, step)
+        else:
+            points = self._line_points(initial, goal, step, midpoint)
         for point in points:
             q[self.indices] = point
             self._check(q, deadline, recovery, clear)
+
+        if point_reference is not None:
+            # One candidate, one sampling step. A spline never certifies a
+            # straight chord. Only merge identical straight starts, and keep
+            # recovery's ordered contact observations completely separate.
+            checked = {goal.tobytes()}
+            if segment is None:
+                checked.add(initial.tobytes())
+            if np.array_equal(initial, goal):
+                checked.add(start.tobytes())
+            for source in (reference, point_reference):
+                origin = np.array([source[n] for n in self.names], dtype=float)
+                q[self.indices] = origin
+                self._check(q, deadline, None, clear)
+                key = origin.tobytes()
+                if key in checked:
+                    continue
+                checked.add(key)
+                for point in self._line_points(origin, goal, step, False):
+                    q[self.indices] = point
+                    self._check(q, deadline, None, clear)
+
+    @staticmethod
+    def _line_points(start, goal, step, midpoint):
+        delta = goal - start
+        count = max(1, math.ceil(np.max(np.abs(delta)) / step))
+        if midpoint:
+            count += count % 2
+        for i in range(1, count + 1):
+            yield start + i / count * delta
 
     @staticmethod
     def _segment_points(segment, switch, step):
@@ -946,15 +974,8 @@ class TeleopCollisionGuard:
             candidate = target if exact else {
                 n: reference[n] + scale * (target[n] - reference[n]) for n in self.names}
             try:
-                self._path(measured, reference, candidate, preview, deadline, clear=clear)
-                if point_reference is not None:
-                    # A point has no incoming upper spline. Check the extra
-                    # chords from the old command and RT as well as measured.
-                    for start in (reference, point_reference):
-                        pose = measured.copy()
-                        pose[self.indices] = [start[n] for n in self.names]
-                        self._check(pose, deadline, None, clear)
-                        self._path(pose, start, candidate, None, deadline, clear=clear)
+                self._path(measured, reference, candidate, preview, deadline, clear=clear,
+                           point_reference=point_reference)
             except SelfCollision as exc:
                 reason = reason or str(exc)
             else:

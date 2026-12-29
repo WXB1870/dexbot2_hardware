@@ -134,3 +134,28 @@ class Collision(unittest.TestCase):
         expired.feedback_until = 0.
         with self.assertRaisesRegex(ValueError,'OBSERVATION_LOST'):
             self.guard.admit(pose,ref,target,point,expired,retreat=(ref,{'left_joint1'},.02))
+
+    def test_only_identical_straight_paths_are_shared(self):
+        guard = self.guard
+        zeros = np.zeros(19)
+        ref = dict.fromkeys(guard.names, 0.)
+        target = dict(ref, left_joint1=.08)
+        rt = dict(ref, left_joint1=-.04)
+        with patch.object(guard, '_line_points', wraps=guard._line_points) as lines:
+            guard._path(zeros, ref, target, None, StreamProgress(self.cfg),
+                        clear=set(), point_reference=dict(ref))
+            self.assertEqual(lines.call_count, 1)
+            lines.reset_mock()
+            guard._path(zeros, ref, target, None, StreamProgress(self.cfg),
+                        clear=set(), point_reference=rt)
+            self.assertEqual(lines.call_count, 2)
+            self.assertAlmostEqual(lines.call_args.args[0][0], -.04)
+
+            # A spline with the same endpoints does not cover its chord.
+            lines.reset_mock()
+            curve = Mock(start=0.)
+            curve.sample.return_value.q = tuple(ref.values())
+            curve.describe.return_value = []
+            guard._path(zeros, ref, target, lambda _: (curve, 0.), StreamProgress(self.cfg),
+                        clear=set(), point_reference=dict(ref))
+            self.assertEqual(lines.call_count, 1)
