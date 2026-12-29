@@ -119,7 +119,7 @@ static std::atomic<int> g_arm_csp_kp_applied[NUM_JOINTS]{};
 static std::atomic<int> g_arm_csp_kp_may_have_changed[NUM_JOINTS]{};
 static int g_arm_csp_quiesce_cycles = 0; // RT thread only
 static bool g_arm_csp_all_matched_rt = false, g_arm_csp_all_zero_rt = true;
-static std::atomic<uint64_t> g_arm_csp_profile{robot_ipc::arm_profile(200, 400)};
+static std::atomic<uint64_t> g_arm_csp_profile{robot_ipc::arm_profile(3000, 30000)};
 /* Deadzone/friction FF fade for drive position mode: 0↔1 over 200 cycles. */
 static constexpr double ARM_CSP_DZ_FADE_PER_CYCLE = 1.0 / 200.0;
 /* In drive position mode the ±bc direction comes from the RT profile's

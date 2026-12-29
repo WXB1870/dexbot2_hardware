@@ -106,7 +106,7 @@ fi
 if (( arm_csp_test || arm_csp_reset_warn_test || arm_csp_sliced_test || (!legacy_soft && !arm_diag && !gain_echo && !l1_csp_test) )); then
     echo "14-arm CSP candidate: one OP Kp write/readback per axis, all targets held until every Kp is verified."
     echo "Mode 1 uses drive Kp raw 300; opt-in GUI mode 2 uses per-axis raw Kp 1..300. Software torque Kp/Kd is ignored; drive D stays at its drag setting."
-    echo "Arm target profile: max 2 deg/s, acceleration 4 deg/s^2; torso/neck: max 2 deg/s, acceleration 4 deg/s^2."
+    echo "V18 arm CSP mode 2 starts at 30 deg/s, 300 deg/s^2. Check the current settings with csp speed."
 fi
 if (( arm_csp_sliced_test || (!legacy_soft && !arm_diag && !gain_echo && !l1_csp_test && !arm_csp_test && !arm_csp_reset_warn_test) )); then
     echo "SLICED MAILBOX (B1): CoE Kp transfers run in the PDO thread, at most one EtherCAT datagram per 1 ms cycle."

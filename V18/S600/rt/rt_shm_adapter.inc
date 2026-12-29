@@ -1100,7 +1100,7 @@ static bool ipc_cli(char *line)
                "hand status 手反馈 | m 0/1 零力开关 | tb 偏置标定 | h 帮助\n"
                "复位/m/tb仅未接管时可用；运动目标全部来自ROS2，Ctrl-C也可停机。\n");
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
-        printf("csp speed [速度deg/s [位置模式加速度deg/s^2]] 默认2/4，模式2单参数30对应300，其余按2倍计算\n");
+        printf("csp speed [速度deg/s [位置模式加速度deg/s^2]] 默认30/300，模式2单参数30对应300，其余按2倍计算\n");
         printf("csp ff [L1..R7] [0..1] 查看/设置驱动位置模式的参考方向摩擦前馈（bc比例），接管中也可用\n");
 #ifdef ARM_CSP_MBX_SLICED_PROBE
         printf("csp kd [L1..R7] [0..%d|drag] 查看/设置驱动位置模式的驱动Kd，接管中也可用\n", ARM_CSP_KD_MAX);
