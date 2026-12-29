@@ -17,10 +17,25 @@ int main() {
     for (auto bad : {"-1","nan","inf","81","0 1","30 0","1 .001","30 nan","30+300","30 301","30 300 x",
                      "30 20", "45 300"})
         assert(!parse_arm_profile(bad,p));
-    for (auto speed : {"29.99","30","30.01","31","45","60","80"}) {
+    assert(parse_arm_profile("30", p) && p == arm_profile(3000,30000));
+    assert(parse_arm_profile("30 60", p) && p == arm_profile(3000,6000));
+    assert(parse_arm_profile("12.346", p) && p == arm_profile(1235,2470));
+    for (auto speed : {"29.99","30.01","31","45","60","80"}) {
         assert(parse_arm_profile(speed,p));
         assert(profile_accel(p) == 2 * profile_speed(p));
     }
+    // A fresh target every 20 ms, no more than 3 degrees ahead. Exercise
+    // the V18 preset with the same 1 ms reference generator as the RT.
+    assert(parse_arm_profile("30", p));
+    AccelLimitedProfile ramp;
+    double q = 0., goal = 0., before = 0.;
+    for (int frame=0; frame<125; ++frame) {
+        if (frame==75) before=q;
+        goal = std::min(goal+.6, q+3.);
+        for (int i=0; i<20; ++i)
+            q = ramp.advance(q,goal,profile_speed(p),profile_accel(p),.001);
+    }
+    assert(q-before > 26. && q-before <= 30.);
     assert(parse_arm_profile("0",p) && !profile_speed(p) && !profile_accel(p));
     // Pure reference motion only. These are offline loads, not drive settings.
     for (double speed : {2.,30.,45.,60.,90.}) {
