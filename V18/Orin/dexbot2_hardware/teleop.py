@@ -94,8 +94,19 @@ class TeleopGeometry:
         self._aabb = None
         self._contacts = lru_cache(maxsize=256)(self._compute_contacts)
 
-    def enable_aabb_pruning(self):
+    def enable_aabb_pruning(self, *, cad_pairs=None, exact_gap=0.):
         """Cull only geometries whose conservative world bounds are separated."""
+        # QP: use the configured link pairs for full CAD distances. Other
+        # pairs still contribute constraints via enclosing convex hulls.
+        # When a hull reaches the target gap, resolve it on the actual mesh.
+        self._cad_exact = None
+        self._exact_gap = exact_gap + 1.e-5
+        if cad_pairs is not None:
+            priority = {frozenset(pair) for pair in cad_pairs}
+            links = [frozenset(pair) for _, _, pair in self.pairs]
+            if not priority <= set(links):
+                raise ValueError('DEXBOT2_CAD_CLEARANCE_PAIR')
+            self._cad_exact = frozenset(i for i,pair in enumerate(links) if pair in priority)
         try:
             if not callable(getattr(self.pin, 'computeCollision', None)):
                 return
@@ -229,7 +240,10 @@ class TeleopGeometry:
             return range(len(self.pairs))
         centers, extents, left, right, padding = self._aabb
         data = self.geometry_data
-        transforms = np.array([pose.homogeneous for pose in data.oMg])
+        # Indexed access avoids copying the entire placement vector on each
+        # iteration in some Pinocchio Python bindings.
+        poses = data.oMg
+        transforms = np.array([poses[i].homogeneous for i in range(len(poses))])
         rotations, translations = transforms[:, :3, :3], transforms[:, :3, 3]
         world_centers = np.einsum('nij,nj->ni', rotations, centers) + translations
         world_extents = np.einsum('nij,nj->ni', np.abs(rotations), extents)
@@ -342,11 +356,11 @@ class TeleopGeometry:
             left,right = self.pairs[i][2]
             if moving is not None and not moving[i]:
                 continue
-            if self._aabb is None or moving is None:
+            if self._aabb is None or (moving is None and (self._cad_exact is None or i in self._cad_exact)):
                 result = self.pin.computeDistance(self.geometry, self.geometry_data, i)
             else:
                 result = self.pin.computeDistance(self.outer, self.outer_data, i)
-                if result.min_distance <= 1e-5 or not math.isfinite(result.min_distance):
+                if result.min_distance <= self._exact_gap or not math.isfinite(result.min_distance):
                     result = self.pin.computeDistance(self.geometry, self.geometry_data, i)
             distance = float(result.min_distance)
             if not math.isfinite(distance):
@@ -513,8 +527,6 @@ class TeleopSolver:
         cad_pairs = config.get('cad_clearance_pairs')
         self.cad_clearance = (TeleopGeometry(urdf, Path(urdf).parent / config['collision_urdf'])
                               if cad_pairs else None)
-        if self.cad_clearance is not None:
-            self.cad_clearance.enable_aabb_pruning()
         cad_weight = config.get('cad_clearance_weight', config['clearance_weight'])
         if not math.isfinite(cad_weight) or cad_weight < 0.:
             raise ValueError('DEXBOT2_TELEOP_CAD_CLEARANCE_WEIGHT')
@@ -522,6 +534,8 @@ class TeleopSolver:
         self.cad_clearance_target = config.get('cad_clearance_target_m', config['clearance_target_m'])
         if not 0. < self.cad_clearance_target < config['clearance_activation_m']:
             raise ValueError('DEXBOT2_TELEOP_CAD_CLEARANCE_TARGET')
+        if self.cad_clearance is not None:
+            self.cad_clearance.enable_aabb_pruning(cad_pairs=cad_pairs, exact_gap=self.cad_clearance_target)
         self.names = tuple(n for group in config['resource_groups'] for n in profile.groups[group])
         self.indices = np.array([self.geometry.joints[n] for n in self.names])
         self.side_active = np.array([name in profile.groups['left_arm'] for name in self.names])

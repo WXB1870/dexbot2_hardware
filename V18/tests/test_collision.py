@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 from bindu_contracts.profile import Profile
-from dexbot2_hardware.teleop import CollisionCheckTimeout, Dexbot2BimanualTeleop, StreamProgress, TeleopCollisionGuard
+from dexbot2_hardware.teleop import (
+    CollisionCheckTimeout, Dexbot2BimanualTeleop, StreamProgress, TeleopCollisionGuard, TeleopSolver)
 
 
 class GuardTiming(unittest.TestCase):
@@ -41,7 +42,8 @@ class Collision(unittest.TestCase):
         (model/'collision_meshes').symlink_to(root.parent/'urdf/collision_meshes')
         cls.cfg = json.loads((root/'Orin/config/teleop_dexbot2_bimanual.json').read_text())
         cls.profile = Profile.load(root/'Orin/entry/profile_s600_abi5_arm30.json')
-        cls.guard = TeleopCollisionGuard(model/'dexbot2_kinematic.urdf',cls.cfg,cls.profile)
+        cls.urdf = model/'dexbot2_kinematic.urdf'
+        cls.guard = TeleopCollisionGuard(cls.urdf,cls.cfg,cls.profile)
         cls.g = cls.guard.geometry
 
     def agree(self, q):
@@ -59,6 +61,29 @@ class Collision(unittest.TestCase):
             q = rng.uniform(*limits.T)
             q[0] = -.5*q[1]
             self.agree(q)
+
+    def test_qp_priority_and_unlisted_contact(self):
+        solver = TeleopSolver(self.urdf, self.cfg, self.profile)
+        cad = solver.cad_clearance
+        self.assertEqual(len(cad._cad_exact), 9)
+        self.assertEqual({frozenset(cad.pairs[i][2]) for i in cad._cad_exact},
+                         {frozenset(pair) for pair in self.cfg['cad_clearance_pairs']})
+        q = np.zeros(19)
+        q[12:] = self.RIGHT
+        cad.place(q)
+        calls = []
+        distance = cad.pin.computeDistance
+        def record(model, data, i):
+            if model is cad.geometry:
+                calls.append(cad.pairs[i][2])
+            return distance(model, data, i)
+        with patch.object(cad.pin, 'computeDistance', record):
+            rows, gap = cad.clearance_gradients(solver.indices, .05, contact=True)
+        self.assertIn(('xiaotui_Link','right_hand'), calls)
+        self.assertIn(('qugan_Link','left_link2'), calls)
+        self.assertLessEqual(gap, 0.)
+        self.assertTrue(any(d == 0 and np.any(row) for d,row in rows))
+        self.assertLess(len(calls),len(list(cad._nearby(.05))))
 
     def test_hand_shin_entry_and_exit(self):
         for offset, angles in [(12,self.RIGHT),(5,self.LEFT)]:
