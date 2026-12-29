@@ -8,6 +8,7 @@ import os
 import signal
 import socket
 import time
+from . import timing_trace
 from .timing_trace import mark
 import uuid
 
@@ -720,6 +721,7 @@ class Dexbot2Real(Dexbot2Node):
         self.control_epoch = None
         self.last_receipt_state = None
         self.last_control_exit = None
+        self._last_exit_key = None
         if self.enabled and self.local_sources == ('teleop',) and self.teleop and self.teleop.events:
             if mobile or hand_release:
                 raise ValueError('V18_TELEOP_OWNER_CONFLICT')
@@ -793,13 +795,19 @@ class Dexbot2Real(Dexbot2Node):
                       ack_age_ms=(now_ns-sample.accepted_stamp_ns)/1e6 if sample and sample.accepted_stamp_ns else None,
                       feedback_age_ms=(now_ns-sample.source_stamp_ns)/1e6 if sample else None,
                       input_left_ms=round((events.input_until-mono)*1000, 2) if math.isfinite(events.input_until) else None,
+                      feedback_left_ms=round((events.feedback_until-mono)*1000, 2) if math.isfinite(events.feedback_until) else None,
+                      last_guard_ms=getattr(self.teleop, 'last_guard_ms', None),
                       base_phase=self.teleop_base.state.get('phase') if self.teleop_base else None)
         mark('control_transition', **record)
         return record
 
     def _end_controls(self, reason='session_end'):
         if self.control_epoch is not None:
-            self.last_control_exit = self._control_record(reason, self.get_clock().now().nanoseconds)
+            sample = self.observer.sample
+            key = self.control_epoch, sample.identity if sample else None, reason
+            if key != getattr(self, '_last_exit_key', None):
+                self.last_control_exit = self._control_record(reason, self.get_clock().now().nanoseconds)
+                self._last_exit_key = key
             self.last_receipt_state = None
         if self.real_session.grippers:
             self.real_session.grippers.cancel()
@@ -849,6 +857,7 @@ class Dexbot2Real(Dexbot2Node):
         if receipt != self.last_receipt_state:
             self._control_record('ack_' + receipt, now_ns)
             self.last_receipt_state = receipt
+            self._last_exit_key = None
         accepted = receipt == 'ok'
         if base and base.recovery is not None:
             neutral = bool(cmd and cmd[1] is not None and not any(cmd[1])
@@ -975,8 +984,10 @@ class Dexbot2Real(Dexbot2Node):
             arm_profile = (msg.arm_speed_rad_s, msg.arm_accel_rad_s2)
             msg = msg.feedback
         try:
-            if self.observer.observe(msg, self.get_clock().now().nanoseconds, time.monotonic(),
-                                     accepted_ns=exact, arm_profile=arm_profile) is False:
+            timing = (self.get_clock().now().nanoseconds, time.monotonic())
+            received = (self.observer.observe(msg, *timing) if exact is None else
+                        self.observer.observe(msg, *timing, accepted_ns=exact, arm_profile=arm_profile))
+            if received is False:
                 return
         except (KeyError, ValueError) as exc:
             self.observer.sample = None
@@ -1209,7 +1220,7 @@ class Dexbot2Real(Dexbot2Node):
         self.engine.acquire(owner, resources, 2., now)
         self.requested = mode
         self.real_session.last_body_error = None
-        self.real_session._tracking_runs.clear()
+        self.real_session.reset_tracking()
         self.real_session.teleop_drive_tracking = mode == 'teleop'
         self.reference_after = self.mpc_selected_at = self.hand_request_after = now
         self.ready_deadline = time.monotonic() + self.ready_timeout
@@ -1451,7 +1462,8 @@ class Dexbot2Real(Dexbot2Node):
         stamp = motion.stamp if motion is not None else 0.
         mark("wire_begin", stamp)
         wire = self.real_session.publish_target(reference, valid_until=deadline)
-        mark("wire_sent", stamp, wire_ns=wire)
+        if timing_trace._enabled:
+            mark("wire_sent", stamp, wire_ns=wire, rt_ns=self.observer.sample.rt_ns, target_rad=dict(reference))
         return wire
 
     def _limit_mpc_position(self, name, position):
@@ -1489,6 +1501,7 @@ class Dexbot2Real(Dexbot2Node):
             self.get_logger().warn('【中断】' + operator_reason(reason))
 
     def _teleop_stop(self, reason, now):
+        self._end_controls(reason)
         self.engine.halt(now, reason)
         self.reason = reason
         self.get_logger().warn(operator_reason(reason))

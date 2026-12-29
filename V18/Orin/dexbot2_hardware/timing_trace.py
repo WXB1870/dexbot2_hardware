@@ -14,6 +14,7 @@ _dropped = 0
 
 def _write():
     path = Path.home() / 'dexbot2-runs' / ('timing-%d-%d.jsonl' % (int(time.time()), os.getpid()))
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('x', buffering=1) as out:
         while True:
             row = _queue.get()

@@ -3,10 +3,25 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 from bindu_contracts.profile import Profile
-from dexbot2_hardware.teleop import StreamProgress, TeleopCollisionGuard
+from dexbot2_hardware.teleop import CollisionCheckTimeout, Dexbot2BimanualTeleop, StreamProgress, TeleopCollisionGuard
+
+
+class GuardTiming(unittest.TestCase):
+    def test_timeout_logged_and_propagated(self):
+        motion, feedback = Mock(), Mock(rt_ns=234)
+        motion.guard.admit.side_effect = CollisionCheckTimeout('timeout')
+        with patch('dexbot2_hardware.teleop.mark') as mark, \
+                patch('time.monotonic_ns', side_effect=(100, 21000100)):
+            with self.assertRaises(CollisionCheckTimeout):
+                Dexbot2BimanualTeleop._admit(motion, 1., feedback, {}, {}, None, 0.)
+        self.assertEqual(motion.last_guard_ms, 21)
+        self.assertEqual(mark.call_args.args[0], 'guard_end')
+        self.assertEqual(mark.call_args.kwargs['reason'], 'timeout')
+        self.assertEqual(mark.call_args.kwargs['rt_ns'], 234)
 
 
 class Collision(unittest.TestCase):

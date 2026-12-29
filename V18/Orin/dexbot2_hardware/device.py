@@ -315,6 +315,13 @@ class Dexbot2RtObserver:
                                        msg.upstream_stamp_ns, accepted_stamp, msg.arm_csp_mask,
                                        gains, status, msg.hand_pose, tuple(msg.right_hand),
                                        measured, positions, reference, velocities, stamp_ns, arm_profile)
+        if (accepted_ns is not None and previous is not None and
+                0 < previous.status.upstream_sample < status.accepted < status.upstream_sample):
+            trace.mark('rt_receipt_gap', self.sample.stamp, identity=identity, rt_ns=msg.rt_ns,
+                       previous_upstream=previous.status.upstream_sample,
+                       previous_ns=previous.upstream_stamp_ns, accepted=status.accepted,
+                       accepted_ns=accepted_stamp, upstream=status.upstream_sample,
+                       upstream_ns=msg.upstream_stamp_ns)
         if arm_profile is not None and (previous is None or previous.arm_profile != arm_profile):
             trace.mark('rt_arm_profile', self.sample.stamp, rt_ns=msg.rt_ns,
                        speed_rad_s=speed, accel_rad_s2=accel)
@@ -343,6 +350,8 @@ class Dexbot2RealSession:
         self.last_body_error = None
         self.teleop_drive_tracking = False
         self._tracking_runs = {}
+        self._tracked_sample = None
+        self._tracked_names = set()
         self._tracking_window_ns = round(2 * profile.control_period * 1e9)
         self.profile, self.device, self.send, self.drop = profile, device, send, drop
         self.names = tuple(profile.groups['left_arm']) + tuple(profile.groups['right_arm'])
@@ -407,7 +416,7 @@ class Dexbot2RealSession:
         if sample.drive_csp_kp is None:
             raise ValueError('DEXBOT2_RT_CSP_FEEDBACK_REQUIRED')
         self._first_frame(sample)
-        self._tracking_runs.clear()
+        self.reset_tracking()
         if self.grippers:
             self.grippers.reset()
         self.identity, self.requested_release, self.last_target = sample.identity, False, None
@@ -508,6 +517,11 @@ class Dexbot2RealSession:
             if abs(sample.positions[name] - self.device.context[name]) > self.MAX_BODY_DRIFT:
                 raise ValueError('DEXBOT2_RT_BODY_DRIFT:' + name)
 
+    def reset_tracking(self):
+        self._tracking_runs.clear()
+        self._tracked_sample = None
+        self._tracked_names.clear()
+
     def _tracking_trip(self, name, rt_ns, error, outside):
         """One vote per joint per RT sample, shared by observation and send."""
         if not outside:
@@ -529,9 +543,20 @@ class Dexbot2RealSession:
 
     def _check_lead(self, target, sample, code):
         arms, body = self.device.arm_names, self.device.waist_names
+        # One immutable RT observation can be consumed by observation, preview
+        # and write. Only the measured-to-CSP comparison is shared. Always
+        # validate the new target, including on the final write.
+        if not all(map(math.isfinite, target.values())):
+            raise ValueError(code)
+        if self.teleop_drive_tracking:
+            if self._tracked_sample is not sample:
+                self._tracked_sample = sample
+                self._tracked_names.clear()
+            elif target.keys() <= self._tracked_names:
+                return
         if self.teleop_drive_tracking and trace._enabled:
             for stage, group in (('arm_tracking', arms), ('body_tracking', body)):
-                names = [n for n in target if n in group]
+                names = [n for n in target if n in group and n not in self._tracked_names]
                 if names:
                     trace.mark(stage, sample.measured_at, check=code, rt_ns=sample.rt_ns,
                                names=names, target_rad=[target[n] for n in names],
@@ -540,19 +565,22 @@ class Dexbot2RealSession:
         for name, position in target.items():
             if not self.teleop_drive_tracking or (name not in arms and name not in body):
                 limit = self.MAX_ARM_LEAD if name in arms else self.MAX_BODY_DRIFT
-                if abs(position - sample.positions[name]) > limit:
+                if not abs(position - sample.positions[name]) <= limit:
                     raise ValueError(code)
+                continue
+            if name in self._tracked_names:
                 continue
             # Both groups use the same RT sample. Their boundary operators differ.
             is_body = name in body
             csp = sample.reference.get(name, math.nan)
             measured = sample.positions.get(name, math.nan)
-            if not math.isfinite(csp) or not math.isfinite(measured) or (is_body and not math.isfinite(position)):
+            if not math.isfinite(csp) or not math.isfinite(measured):
                 fault = 'DEXBOT2_INVALID_BODY_FEEDBACK' if is_body else 'DEXBOT2_INVALID_DRIVE_FEEDBACK'
             else:
                 error = abs(csp - measured)
                 outside = error >= self.MAX_BODY_TRACKING_ERROR - 1.e-12 if is_body else error > self.MAX_ARM_LEAD
                 if not self._tracking_trip(name, sample.rt_ns, error, outside):
+                    self._tracked_names.add(name)
                     continue
                 fault = 'DEXBOT2_BODY_RT_TO_MEASURED' if is_body else 'DEXBOT2_RT_DRIVE_TRACKING_ERROR'
             reason = fault + ':' + name

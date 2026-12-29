@@ -1098,6 +1098,7 @@ class Dexbot2BimanualTeleop:
         # Only the fixed-base V18 controller uses edge-confirmed engagement.
         session_cfg = dict(self.config, confirm_grip_frames=True) if self.body is not None else self.config
         self.guard.reset_escape()
+        self.last_guard_ms = None
         self.awaiting_motion = True
         self.session = self.session_type(session_cfg, 0, now)
         self.events = StreamProgress(self.config) if self.body is not None else None
@@ -1113,6 +1114,22 @@ class Dexbot2BimanualTeleop:
         self.last_measured = None
         self.limited_since = None
         # A running numerical request remains owned by its old session.
+
+    def _admit(self, stamp, feedback, reference, target, preview, deadline, **options):
+        rt_ns = getattr(feedback, 'rt_ns', None)
+        mark('guard_begin', stamp, rt_ns=rt_ns)
+        start = time.monotonic_ns()
+        try:
+            result = self.guard.admit(feedback.positions, reference, target, preview, deadline, **options)
+        except Exception as exc:
+            self.last_guard_ms = (time.monotonic_ns() - start) / 1e6
+            mark('guard_end', stamp, rt_ns=rt_ns, duration_ms=self.last_guard_ms,
+                 scale=None, reason=str(exc), exception=type(exc).__name__)
+            raise
+        self.last_guard_ms = (time.monotonic_ns() - start) / 1e6
+        mark('guard_end', stamp, rt_ns=rt_ns, duration_ms=self.last_guard_ms,
+             scale=float(result[1]), reason=result[2])
+        return result
 
     def _path_deadline(self, now, mono, expiry, feedback, direct):
         if self.events is not None:
@@ -1213,11 +1230,9 @@ class Dexbot2BimanualTeleop:
         mark('grip_release', stamp, seq=left.seq, mask=mask, feedback_stamp=feedback.stamp,
              previous_rad={n: reference[n] for n in held}, hold_rad=held)
         with execution.checked_frame(now, held, release=True) as preview:
-            mark('guard_begin', stamp)
-            candidate, scale, reason = self.guard.admit(
-                feedback.positions, reference, target, preview, deadline, exact=True,
+            candidate, scale, reason = self._admit(
+                stamp, feedback, reference, target, preview, deadline, exact=True,
                 retreat=(feedback.reference,(),0.) if self.events is not None else None)
-            mark('guard_end', stamp, scale=float(scale), reason=reason)
             if candidate is None or (scale != 1. and self.guard.live_pairs is None):
                 raise TeleopPathBlocked('DEXBOT2_RELEASE_COLLISION_BLOCKED:' + reason)
             checked = time.monotonic()
@@ -1551,7 +1566,6 @@ class Dexbot2BimanualTeleop:
         pins = self.guard.names if events is not None and self.awaiting_motion and not self.body.homing else direct
         with execution.checked_frame(now, pins) as preview:
             point = feedback.reference if pins else None
-            mark("guard_begin", stamp)
             clear = set()  # only for this fixed feedback and preview
             allowed = set()
             if events is not None and not self.body.homing and not braking and not probing:
@@ -1572,11 +1586,10 @@ class Dexbot2BimanualTeleop:
                 elif self.awaiting_motion:
                     first_hold = True
                     target = self._csp_hold(self.guard.names,feedback)
-            candidate, scale, reason = self.guard.admit(
-                feedback.positions, reference, target, preview,
+            candidate, scale, reason = self._admit(
+                stamp, feedback, reference, target, preview,
                 deadline, point_reference=point, clear=clear, exact=first_hold,
                 retreat=(feedback.reference,allowed,stamp-execution.last_observed) if events is not None else None)
-            mark("guard_end", stamp, scale=float(scale), reason=reason)
             blocked = scale == 0. and bool(reason)
             # Only a fully checked zero-step hold can stay in teleop.
             # Never turn a failed path or a homing move into a free retry.
@@ -1660,8 +1673,8 @@ class Dexbot2BimanualTeleop:
             trial, factor = self.guard._limit_step(reference,trial,constraints)
             if not factor or trial == hold:
                 continue
-            result, _, _ = self.guard.admit(feedback.positions, reference, trial,
-                                           preview, deadline, exact=True, point_reference=rt, clear=clear)
+            result, _, _ = self._admit(feedback.stamp, feedback, reference, trial, preview,
+                                       deadline, exact=True, point_reference=rt, clear=clear)
             if result is not None:
                 permitted.append(result)
         return permitted[0] if len(permitted) == 1 else hold

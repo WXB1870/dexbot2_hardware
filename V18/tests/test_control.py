@@ -10,6 +10,7 @@ from dexbot2_hardware.device import Dexbot2RealSession, Dexbot2RtObserver, recei
 from dexbot2_hardware.whole_body import BasePort
 from dexbot2_hardware.body_controls import BodyControls
 from dexbot2_hardware.position_loop import close_position_loop
+from dexbot2_hardware import timing_trace
 from base_io import Drive
 
 # Import production control methods without a ROS node or the native planner.
@@ -40,7 +41,10 @@ class Receipts(unittest.TestCase):
 
     def test_recorded_gap(self):
         self.receive(74030000, 593, 596, 73941479, self.origin+38100000)
-        sample = self.receive(193030000, 605, 606, 192744072, self.origin+181150511)
+        with patch.object(timing_trace, 'mark') as mark:
+            sample = self.receive(193030000, 605, 606, 192744072, self.origin+181150511)
+        self.assertEqual(mark.call_args.args[0], 'rt_receipt_gap')
+        self.assertEqual(mark.call_args.kwargs['accepted_ns'], self.origin+181150511)
         now = self.origin+278582300
         self.assertEqual(now-sample.accepted_stamp_ns, 97431789)
         self.assertEqual(receipt_state(sample, (1,2), now, .1), 'ok')
@@ -60,6 +64,52 @@ class Receipts(unittest.TestCase):
         for ns, state in ((-1001,'future'), (-1000,'ok'), (100000000,'ok'), (100000001,'late'),
                           (199999999,'late'), (200000000,'expired'), (213000000,'expired')):
             self.assertEqual(receipt_state(s, (1,2), self.origin+ns, .1), state)
+
+
+class Tracking(unittest.TestCase):
+    def setUp(self):
+        profile = NS(control_period=.02, groups={'left_arm':['a'], 'right_arm':[]}, feedback_tolerances={})
+        device = NS(arm_names={'a'}, waist_names={'b'})
+        self.session = Dexbot2RealSession(profile, device, (), None, None)
+        self.session.teleop_drive_tracking = True
+
+    @staticmethod
+    def frame(ms, arm=0., body=0.):
+        return NS(rt_ns=ms*1_000_000, measured_at=ms/1000, positions={'a':0.,'b':0.},
+                  reference={'a':math.radians(arm), 'b':math.radians(body)})
+
+    def test_share_only_observation_and_log_once(self):
+        s = self.session
+        f = self.frame(1, 3., 5.)
+        with patch.object(s,'_tracking_trip',wraps=s._tracking_trip) as vote, \
+                patch.object(timing_trace,'_enabled',True), patch.object(timing_trace,'mark') as mark:
+            for i in range(10):
+                s.check_target({'a':i*.001}, f)
+            self.assertEqual((vote.call_count, mark.call_count), (1,1))
+            with self.assertRaises(ValueError):
+                s.check_target({'a':math.nan}, f)
+            s.check_target({'a':0.,'b':0.}, f)
+            self.assertEqual((vote.call_count,mark.call_count), (2,2))
+            self.assertEqual(set(s._tracking_runs), {'b'})
+            s.reset_tracking()
+            s.check_target({'a':0.}, f)
+            self.assertEqual(vote.call_count,3)
+        s.teleop_drive_tracking = False
+        with self.assertRaisesRegex(ValueError, 'TARGET_LEAD'):
+            s.check_target({'a':1.}, f)
+
+    def test_tracking_window_reset_and_rises(self):
+        s = self.session
+        for ms, a in [(1,4.),(30,4.),(40,3.),(50,4.),(60,4.1)]:
+            s.check_target({'a':0.}, self.frame(ms,a))
+        f = self.frame(70,4.2)
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, 'DRIVE_TRACKING_ERROR:a'):
+                s.check_target({'a':0.}, f)
+        for ms in (80,119):
+            s.check_target({'b':0.}, self.frame(ms,body=5.))
+        with self.assertRaisesRegex(ValueError, 'BODY_RT_TO_MEASURED:b'):
+            s.check_target({'b':0.}, self.frame(120,body=5.))
 
 
 class Velocity(unittest.TestCase):
@@ -220,6 +270,22 @@ class BaseRecovery(unittest.TestCase):
         self.fresh()
         self.assertIsNone(self.port.recovery)
         self.assertEqual(len(self.ops),1)
+
+    def test_first_bad_frame_is_preserved_until_recovery(self):
+        self.s.status.error = 7
+        self.out.teleop.last_guard_ms = 24.
+        self.command()
+        first = self.out.last_control_exit
+        self.assertEqual(first['reason'], 'ack_invalid')
+        self.assertEqual(first['last_guard_ms'], 24.)
+        self.now += .01
+        self.command()
+        self.assertIs(self.out.last_control_exit, first)
+        self.s.status.error = 0
+        self.fresh()
+        self.s.status.error = 7
+        self.command()
+        self.assertGreater(self.out.last_control_exit['wall_at_ns'], first['wall_at_ns'])
 
     def test_wrong_token(self):
         self.ready(mismatched=True)
