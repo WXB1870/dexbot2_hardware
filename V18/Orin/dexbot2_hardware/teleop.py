@@ -132,10 +132,58 @@ class TeleopGeometry:
         self._window = None
         self._reach = self._motion_bounds()
         self._pair_cache = {}
+        self._shin_tests = {}
+        self._shin_vertices = {}
+        for i, (a, b, links) in enumerate(self.pairs):
+            if (links[0] == 'xiaotui_Link' and links[1] in ('right_hand', 'left_hand')
+                    and margins[i] == 0.):
+                self._prepare_shin_test(i, self.geometry.geometryObjects, a, b)
         self.dependent = (self._reach[left]+self._reach[right]) > 0 if self._reach is not None else None
         if self._reach is not None:
-            self._dependencies = [np.flatnonzero((self._reach[a] > 0) | (self._reach[b] > 0))
-                                  for a,b,_ in self.pairs]
+            # A common ancestor moves both objects by the same rigid transform.
+            # Its rotation cancels from relative distance and boolean contact.
+            # Keep full world dependencies for Jacobians, normals and recovery.
+            a, b = self._reach[left], self._reach[right]
+            self._relative_reach = np.where((a > 0) & (b > 0), 0., a+b)
+            self._dependencies = [np.flatnonzero(row) for row in self._relative_reach]
+
+    def _prepare_shin_test(self, i, objects, a, b):
+        # A point of a shin triangle strictly inside the convex hand is a
+        # positive collision proof only. Never use it to certify clearance.
+        from scipy.spatial import ConvexHull, QhullError
+        shin, hand = objects[a].geometry, objects[b].geometry
+        if not (Path(objects[b].meshPath).stem.endswith('_hull') and
+                callable(getattr(hand, 'points', None)) and hasattr(hand, 'num_points') and
+                hasattr(shin, 'num_tris') and callable(getattr(shin, 'tri_indices', None))
+                and callable(getattr(shin, 'vertices', None))):
+            return
+        try:
+            planes = ConvexHull(hand.points()).equations
+            vertices = np.array(shin.vertices(), copy=True)
+            if vertices.ndim == 2 and vertices.shape[1] == 3 and np.isfinite(planes).all():
+                self._shin_tests[i] = (shin, vertices, planes[:,:3].copy(), -planes[:,3]-1.e-6)
+        except (AttributeError, TypeError, ValueError, QhullError):
+            return  # Unsupported model/binding: retain the exact mesh path.
+
+    def _shin_hit(self, i, data):
+        shin, vertices, normals, bounds = self._shin_tests[i]
+        a, b, _ = self.pairs[i]
+        pose = data.oMg[b].inverse() * data.oMg[a]
+        witness = self._shin_vertices.get(i)
+        if witness is not None and np.all(normals @ (pose.rotation @ witness + pose.translation) < bounds):
+            return True
+        hit = self.pin.computeCollision(self.geometry, data, i)
+        if hit:
+            for c in data.collisionResults[i].getContacts():
+                if not 0 <= getattr(c, 'b1', -1) < shin.num_tris:
+                    continue
+                tri = shin.tri_indices(c.b1)
+                for j in range(3):
+                    vertex = vertices[tri[j]]
+                    if np.all(normals @ (pose.rotation @ vertex + pose.translation) < bounds):
+                        self._shin_vertices[i] = vertex
+                        return True
+        return hit
 
     def _motion_bounds(self):
         model = self.model
@@ -155,26 +203,26 @@ class TeleopGeometry:
     def _candidates(self, q):
         # Broad phase only. The margin changes cache lifetime, never the
         # collision threshold. Exact tests still run at every original sample.
-        if self._reach is None:
-            return self._nearby(0.)
         # Separate bounds for links avoid charging stationary bodies for
         # motion elsewhere. Disjoint hulls give a lower bound on mesh gap.
         margin = .04
-        if self._window is not None:
+        if self._reach is not None and self._window is not None:
             origin, ids, reach, gaps = self._window
             excursion = np.abs(q-origin)
             if np.max(self._reach @ excursion) < margin * .5:
-                return ids[reach @ excursion >= gaps].tolist()
+                return ids[reach @ excursion >= gaps].tolist(), False
+        self.pin.updateGeometryPlacements(self.model, self.data, self.geometry, self.geometry_data, q)
+        if self._reach is None:
+            return self._nearby(0.), True
         ids = np.fromiter(self._nearby(margin), dtype=int)
         self.pin.updateGeometryPlacements(self.model,self.data,self.outer,self.outer_data)
         gaps = np.array([self.pin.computeDistance(self.outer,self.outer_data,int(i)).min_distance
                          for i in ids])
         gaps -= self._aabb[-1][ids,0] + 1e-5
         gaps[~np.isfinite(gaps)] = 0.
-        left,right = self._aabb[2:4]
-        reach = self._reach[left[ids]] + self._reach[right[ids]]
+        reach = self._relative_reach[ids]
         self._window = (q.copy(),ids,reach,gaps)
-        return ids[gaps <= 0.].tolist()
+        return ids[gaps <= 0.].tolist(), True
 
     def _nearby(self, margin):
         if self._aabb is None:
@@ -195,15 +243,19 @@ class TeleopGeometry:
 
     def _aabb_contacts(self, q):
         data = self.geometry_data
-        self.pin.updateGeometryPlacements(self.model, self.data, self.geometry, data, q)
+        candidates, placed = self._candidates(q)
         hits = {}
-        for i in self._candidates(q):
+        for i in candidates:
             key = q.take(self._dependencies[i]).tobytes() if self._reach is not None else None
             prev = self._pair_cache.get(i)
             if key is not None and prev is not None and key == prev[0]:
                 hit = prev[1]
             else:
-                hit = self.pin.computeCollision(self.geometry, data, i)
+                if not placed:
+                    self.pin.updateGeometryPlacements(self.model, self.data, self.geometry, data, q)
+                    placed = True
+                hit = (self._shin_hit(i, data) if i in self._shin_tests else
+                       self.pin.computeCollision(self.geometry, data, i))
                 self._pair_cache[i] = key,hit
             if hit:
                 hits[self.pairs[i][2]] = 0.

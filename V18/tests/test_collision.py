@@ -1,0 +1,75 @@
+"""Use the V18 URDF and the repository's identical collision meshes."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+from bindu_contracts.profile import Profile
+from dexbot2_hardware.teleop import StreamProgress, TeleopCollisionGuard
+
+
+class Collision(unittest.TestCase):
+    # Synthetic CAD contact poses, never motion targets.
+    RIGHT = [1.044098806, -.379129413, .331618040, -.378048315, .391199519, .553479371, -1.365889382]
+    LEFT = [.625208200, .161814003, .682113057, 2.102430147, .826678722, .361625, .285403596]
+
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parents[1]
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        model = Path(temp.name)/'dexbot2_hardware/urdf'
+        model.mkdir(parents=True)
+        for f in (root/'Orin/urdf').glob('*.urdf'):
+            (model/f.name).write_bytes(f.read_bytes())
+        (model/'collision_meshes').symlink_to(root.parent/'urdf/collision_meshes')
+        cls.cfg = json.loads((root/'Orin/config/teleop_dexbot2_bimanual.json').read_text())
+        cls.profile = Profile.load(root/'Orin/entry/profile_s600_abi5_arm30.json')
+        cls.guard = TeleopCollisionGuard(model/'dexbot2_kinematic.urdf',cls.cfg,cls.profile)
+        cls.g = cls.guard.geometry
+
+    def agree(self, q):
+        # Depths use the full detector and independent data instead of
+        # candidate pruning or boolean caches.
+        self.assertEqual(set(self.g.contacts(q,False)), set(self.g.contacts(q,True)))
+
+    def test_pair_coverage(self):
+        g = self.g
+        self.assertEqual(len(g.pairs),854)
+        self.assertEqual(np.count_nonzero(g._relative_reach[:,g.joints['qugan_joint']]),124)
+        rng = np.random.default_rng(547)
+        limits = np.array([self.profile.limits[n] for n in g.joints])
+        for _ in range(120):
+            q = rng.uniform(*limits.T)
+            q[0] = -.5*q[1]
+            self.agree(q)
+
+    def test_hand_shin_entry_and_exit(self):
+        for offset, angles in [(12,self.RIGHT),(5,self.LEFT)]:
+            q = np.zeros(19)
+            q[offset:offset+7] = angles
+            self.assertTrue(self.g.contacts(q,False))
+            for a in np.linspace(-.1,.1,161):
+                q[2] = a
+                q[0], q[1] = -.1*abs(a), .2*abs(a)
+                self.agree(q)
+        self.assertTrue(self.g._shin_vertices)
+
+    def test_partner_still_checked(self):
+        def point(target):
+            return None,0.
+        point.pinned=point
+        q = np.zeros(19)
+        q[12:] = self.RIGHT
+        pose = dict(zip(self.g.joints,q))
+        ref = {n:pose[n] for n in self.guard.names}
+        target = dict(ref, left_joint1=.01)
+        result, _, reason = self.guard.admit(pose,ref,target,point,StreamProgress(self.cfg),
+                                               retreat=(ref,{'left_joint1'},.02))
+        self.assertEqual(reason,'DEXBOT2_RETREAT_ONLY:xiaotui_Link/right_hand')
+        self.assertEqual(result,target)
+        expired = StreamProgress(self.cfg)
+        expired.feedback_until = 0.
+        with self.assertRaisesRegex(ValueError,'OBSERVATION_LOST'):
+            self.guard.admit(pose,ref,target,point,expired,retreat=(ref,{'left_joint1'},.02))
