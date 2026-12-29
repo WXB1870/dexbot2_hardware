@@ -54,6 +54,9 @@ class Collision(unittest.TestCase):
     def test_pair_coverage(self):
         g = self.g
         self.assertEqual(len(g.pairs),854)
+        self.assertEqual(len(g._members),163)
+        self.assertEqual(sorted(i for ids in g._members for i in ids), list(range(len(g.pairs))))
+        self.assertTrue(np.all(g._group_reach[g._group] >= g._relative_reach))
         self.assertEqual(np.count_nonzero(g._relative_reach[:,g.joints['qugan_joint']]),124)
         rng = np.random.default_rng(547)
         limits = np.array([self.profile.limits[n] for n in g.joints])
@@ -61,6 +64,24 @@ class Collision(unittest.TestCase):
             q = rng.uniform(*limits.T)
             q[0] = -.5*q[1]
             self.agree(q)
+
+    def test_incremental_reversal_and_large_branch_change(self):
+        g = self.g
+        q = np.zeros(19)
+        q[12:] = self.RIGHT
+        g._window = None
+        g._contacts.cache_clear()
+        with patch.object(g, '_box_gaps', wraps=g._box_gaps) as boxes:
+            for angle in np.r_[np.linspace(0., .1, 61), np.linspace(.105, -.013, 76)]:
+                q[5] = angle
+                self.agree(q)
+                self.assertIn(('xiaotui_Link','right_hand'), g.contacts(q,False))
+            self.assertLess(boxes.call_count, 15)
+            prior = boxes.call_count
+            q[12:] = 0.
+            self.agree(q)
+            self.assertGreater(boxes.call_count, prior)
+            self.assertNotIn(('xiaotui_Link','right_hand'), g.contacts(q,False))
 
     def test_qp_priority_and_unlisted_contact(self):
         solver = TeleopSolver(self.urdf, self.cfg, self.profile)

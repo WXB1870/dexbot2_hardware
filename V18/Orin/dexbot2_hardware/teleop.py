@@ -149,14 +149,22 @@ class TeleopGeometry:
             if (links[0] == 'xiaotui_Link' and links[1] in ('right_hand', 'left_hand')
                     and margins[i] == 0.):
                 self._prepare_shin_test(i, self.geometry.geometryObjects, a, b)
-        self.dependent = (self._reach[left]+self._reach[right]) > 0 if self._reach is not None else None
+        self.dependent = None
         if self._reach is not None:
             # A common ancestor moves both objects by the same rigid transform.
             # Its rotation cancels from relative distance and boolean contact.
-            # Keep full world dependencies for Jacobians, normals and recovery.
             a, b = self._reach[left], self._reach[right]
             self._relative_reach = np.where((a > 0) & (b > 0), 0., a+b)
-            self._dependencies = [np.flatnonzero(row) for row in self._relative_reach]
+            # The cylinder and two end spheres of an arm link move together.
+            # Group by relative joint chain, not by geometry primitive. The
+            # largest lever for each axis bounds every pair in the group.
+            self.dependent = self._relative_reach > 0
+            axes, inverse = np.unique(self.dependent, axis=0, return_inverse=True)
+            self._group = inverse.ravel()
+            self._group_reach = np.zeros(axes.shape)
+            np.maximum.at(self._group_reach, self._group, self._relative_reach)
+            self._members = [np.flatnonzero(self._group == i).tolist() for i in range(len(axes))]
+            self._dependencies = [np.flatnonzero(row) for row in axes]
 
     def _prepare_shin_test(self, i, objects, a, b):
         # A point of a shin triangle strictly inside the convex hand is a
@@ -212,32 +220,52 @@ class TeleopGeometry:
         return reach if np.isfinite(reach).all() else None
 
     def _candidates(self, q):
-        # Broad phase only. The margin changes cache lifetime, never the
-        # collision threshold. Exact tests still run at every original sample.
-        # Separate bounds for links avoid charging stationary bodies for
-        # motion elsewhere. Disjoint hulls give a lower bound on mesh gap.
-        margin = .04
-        if self._reach is not None and self._window is not None:
-            origin, ids, reach, gaps = self._window
-            excursion = np.abs(q-origin)
-            if np.max(self._reach @ excursion) < margin * .5:
-                return ids[reach @ excursion >= gaps].tolist(), False
-        self.pin.updateGeometryPlacements(self.model, self.data, self.geometry, self.geometry_data, q)
         if self._reach is None:
+            self.pin.updateGeometryPlacements(self.model, self.data, self.geometry, self.geometry_data, q)
             return self._nearby(0.), True
-        ids = np.fromiter(self._nearby(margin), dtype=int)
-        self.pin.updateGeometryPlacements(self.model,self.data,self.outer,self.outer_data)
-        gaps = np.array([self.pin.computeDistance(self.outer,self.outer_data,int(i)).min_distance
-                         for i in ids])
-        gaps -= self._aabb[-1][ids,0] + 1e-5
-        gaps[~np.isfinite(gaps)] = 0.
-        reach = self._relative_reach[ids]
-        self._window = (q.copy(),ids,reach,gaps)
-        return ids[gaps <= 0.].tolist(), True
+        # Subtract a bound on relative travel at every new pose, including
+        # reversals and jumps between different branches of a proposed path.
+        # Unresolved pairs remain in the exact detector at EVERY sample.
+        if self._window is not None:
+            last, remaining, exact = self._window
+            remaining = remaining - self._group_reach @ np.abs(q-last)
+            expired = np.flatnonzero(~(remaining > 0.))
+            if not expired.size:
+                self._window = q.copy(), remaining, exact
+                return exact, False
+        # A large jump is cheaper to re-index with boxes than to query all
+        # expired convex hulls. This cutoff affects cost only.
+        placed = self._window is None or expired.size > 8
+        if placed:
+            self.pin.updateGeometryPlacements(self.model, self.data, self.geometry, self.geometry_data, q)
+            gaps = self._box_gaps()
+            separated = gaps > 0.
+            remaining = np.full(len(self._members), np.inf)
+            np.minimum.at(remaining, self._group, np.where(separated, gaps, np.inf))
+            ids = np.flatnonzero(~separated).tolist()
+            active = set()
+        else:
+            ids = [i for group in expired for i in self._members[group]]
+            remaining[expired] = np.inf
+            active = set(exact).difference(ids)
+        if ids:
+            if placed:
+                self.pin.updateGeometryPlacements(self.model, self.data, self.outer, self.outer_data)
+            else:
+                self.pin.updateGeometryPlacements(self.model, self.data, self.outer, self.outer_data, q)
+            for i in ids:
+                distance = self.pin.computeDistance(self.outer, self.outer_data, i).min_distance
+                gap = distance - self._aabb[-1][i,0] - 1.e-5
+                if not math.isfinite(gap) or gap <= 0.:
+                    active.add(i)
+                    gap = .01  # Refresh classification after 1 cm, never skip the exact test.
+                group = self._group[i]
+                remaining[group] = min(remaining[group], gap)
+        exact = tuple(sorted(active))
+        self._window = q.copy(), remaining, exact
+        return exact, placed
 
-    def _nearby(self, margin):
-        if self._aabb is None:
-            return range(len(self.pairs))
+    def _box_gaps(self):
         centers, extents, left, right, padding = self._aabb
         data = self.geometry_data
         # Indexed access avoids copying the entire placement vector on each
@@ -250,17 +278,22 @@ class TeleopGeometry:
         # The indices are nonnegative positions in the geometry array.
         gap = np.abs(world_centers.take(left, axis=0) - world_centers.take(right, axis=0))
         span = world_extents.take(left, axis=0) + world_extents.take(right, axis=0) + padding
-        # Unknown bounds are sent to the exact detector as well.
-        separated = np.isfinite(gap) & np.isfinite(span) & (gap > span + margin)
-        pairs = np.flatnonzero(~(separated[:, 0] | separated[:, 1] | separated[:, 2]))
-        return map(int, pairs)
+        delta = gap - span
+        gaps = np.maximum(np.maximum(delta[:,0], delta[:,1]), delta[:,2])
+        gaps[~np.isfinite(gaps)] = 0.
+        return gaps
+
+    def _nearby(self, margin):
+        if self._aabb is None:
+            return range(len(self.pairs))
+        return np.flatnonzero(self._box_gaps() <= margin).tolist()
 
     def _aabb_contacts(self, q):
         data = self.geometry_data
         candidates, placed = self._candidates(q)
         hits = {}
         for i in candidates:
-            key = q.take(self._dependencies[i]).tobytes() if self._reach is not None else None
+            key = q.take(self._dependencies[self._group[i]]).tobytes() if self._reach is not None else None
             prev = self._pair_cache.get(i)
             if key is not None and prev is not None and key == prev[0]:
                 hit = prev[1]
