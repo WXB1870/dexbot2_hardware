@@ -87,6 +87,52 @@ int main() {
     v[10] = 0;
     drive.csp_speed = NAN;
     assert(!drive.step(position, {}, v, {}));
+    for (int sign : {-1, 1}) {
+        SoftImpedance moving;
+        moving.csp_speed = 30 * RAD;
+        moving.csp_accel = 300 * RAD;
+        position.position[3] = sign * RAD * 20;
+        std::array<double, N> q{};
+        v.fill(0.);
+        for (int i = 0; i < 110; ++i) {
+            assert(moving.step(position, q, v, {}));
+            q[3] = moving.reference[3];
+        }
+        v[3] = arm_feedback_rad_s(36939, sign);  // 13:43:05 L4 peak
+        assert(moving.step(position, q, v, {}));
+        auto stopped = moving;
+        stopped.csp_speed = stopped.csp_accel = 0;
+        assert(stopped.step(position, q, v, {}) && stopped.reference == moving.reference);
+        moving.csp_speed = 2 * RAD;
+        moving.csp_accel = 4 * RAD;
+        v[4] = arm_feedback_rad_s(12001, sign);
+        assert(!moving.step(position, q, v, {}));  // idle axis gets no allowance
+        v[4] = 0.;
+        assert(!moving.step({}, q, v, {}));  // zero-force has its own threshold
+        auto stuck = moving;
+        int cycles = 0;
+        while (cycles < 100 && stuck.step(position, q, v, {})) ++cycles;
+        assert(cycles == 11);
+        const double start = moving.reference[3];
+        for (int i = 0; i < 94; ++i) {
+            v[3] = arm_feedback_rad_s(36939 - i * 300, sign);
+            assert(moving.step(position, q, v, {}));
+            assert(stopped.step(position, q, v, {}) && stopped.reference[3] == start);
+            q[3] = moving.reference[3];
+        }
+        assert(std::abs(moving.motion[3].velocity) <= 2 * RAD);
+        assert(std::abs(q[3] - start) < 1.5 * RAD);
+        v[3] = arm_feedback_rad_s(12001, sign);
+        assert(!moving.step(position, q, v, {}));
+        v[3] = arm_feedback_rad_s(12000, sign);
+        assert(moving.step(position, q, v, {}));
+        for (int i = 0; i < 6; ++i) {
+            v[3] = 0;
+            assert(stopped.step(position, q, v, {}));
+        }
+        v[3] = arm_feedback_rad_s(10001, sign);
+        assert(!stopped.step(position, q, v, {}));
+    }
 #else
     v[10] = arm_feedback_rad_s(10001, 1);
     assert(!soft.step(compliant, {}, v, {}));

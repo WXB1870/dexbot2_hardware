@@ -11,27 +11,32 @@ struct SoftImpedance {
     std::array<AccelLimitedProfile, ARM_N> motion{};
     // Drive-CSP candidate profile limits (rad/s, rad/s^2); set by the RT owner.
     double csp_speed = 2.0 * RAD, csp_accel = 4.0 * RAD;
+    std::array<double, ARM_N> brake_speed{}, brake_accel{};
 #endif
     bool initialized = false;
     uint64_t previous_mode = 0;
     bool step(const Command& c, const std::array<double, N>& actual,
               const std::array<double, ARM_N>& velocity_rad_s, const Limits& limits) noexcept {
         if (!gains_valid(c)) return false;
-        double speed_limit = ARM_SPEED_MARGIN_RAD_S;
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
-        // Both position modes use the drive profile. Leave room for tracking
-        // transients in feedback only, without changing the reference ramp.
-        if (c.arm_mode != 0) {
-            if (!(csp_speed >= 0 && csp_speed <= ARM_CSP_MAX_DEG_S * RAD)) return false;
-            // Profile (0.01 deg/s) and PDO (0.001 deg/s) round differently at equality.
-            constexpr double rounding = 4 * std::numeric_limits<double>::epsilon();
-            speed_limit = std::min(ARM_CSP_MAX_DEG_S * RAD, csp_speed + ARM_SPEED_MARGIN_RAD_S + rounding);
-        }
+        const bool continuing = initialized && c.arm_mode != 0 && previous_mode == c.arm_mode;
+        if (c.arm_mode != 0 && (!(csp_speed >= 0 && csp_speed <= ARM_CSP_MAX_DEG_S * RAD) ||
+                !std::isfinite(csp_accel) || csp_accel < 0 || (csp_speed > 0 && csp_accel == 0))) return false;
 #endif
-        for (std::size_t j = 0; j < ARM_N; ++j)
+        for (std::size_t j = 0; j < ARM_N; ++j) {
+            double speed_limit = ARM_SPEED_MARGIN_RAD_S;
+#ifdef ARM_CSP_ALL_SWITCH_PROBE
+            if (c.arm_mode != 0) {
+                // Profile (0.01 deg/s) and PDO (0.001 deg/s) round differently at equality.
+                constexpr double rounding = 4 * std::numeric_limits<double>::epsilon();
+                const double cap = continuing ? std::max(csp_speed, brake_speed[j]) : csp_speed;
+                speed_limit = std::min(ARM_CSP_MAX_DEG_S * RAD, cap + ARM_SPEED_MARGIN_RAD_S + rounding);
+            }
+#endif
             if (!std::isfinite(actual[j]) || !std::isfinite(velocity_rad_s[j]) ||
                 actual[j] < limits.low[j] - RAD || actual[j] > limits.high[j] + RAD ||
                 std::abs(velocity_rad_s[j]) > speed_limit) return false;
+        }
         for (std::size_t j = 0; j < ARM_N; ++j) {
             if (!initialized || c.arm_mode == 0 || previous_mode != c.arm_mode) {
                 reference[j] = actual[j];
@@ -41,8 +46,13 @@ struct SoftImpedance {
             }
             if (c.arm_mode != 0) {
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
+                // A downshift must not stretch 30 -> 2 deg/s braking from 94 ms to 7 s.
+                // Only excess speed uses the previous ramp. Zero still holds immediately.
+                const bool slowing = continuing && brake_speed[j] > csp_speed;
+                const double accel = slowing && std::abs(motion[j].velocity) > csp_speed
+                    ? std::max(brake_accel[j], csp_accel) : csp_accel;
                 reference[j] = motion[j].advance(reference[j], c.position[j],
-                                                  csp_speed, csp_accel, .001);
+                                                  csp_speed, accel, .001);
                 const double before_clamp = reference[j];
 #else
                 reference[j] += std::clamp(c.position[j] - reference[j], -0.5 * RAD * .001, 0.5 * RAD * .001);
@@ -51,6 +61,14 @@ struct SoftImpedance {
                 reference[j] = std::clamp(reference[j], limits.low[j], limits.high[j]);
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
                 if (reference[j] != before_clamp) motion[j].reset();
+                if (slowing) {
+                    // Feedback cannot extend the decay or grant headroom to another axis.
+                    brake_speed[j] = std::max(csp_speed, brake_speed[j] - brake_accel[j] * .001);
+                } else {
+                    brake_speed[j] = std::min(csp_speed, std::max(std::abs(motion[j].velocity),
+                                                                  std::abs(velocity_rad_s[j])));
+                    brake_accel[j] = csp_accel;
+                }
 #endif
             }
             const double want_kp = c.arm_mode == 1 ? c.arm_kp[j] : 0;

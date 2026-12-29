@@ -90,6 +90,7 @@ static void ipc_freeze_body(void)
 static void ipc_end_session(const char *why)
 {
     ipc_freeze_body();
+    ipc_soft.initialized = false;
     ipc_gate = robot_ipc::Gate{};
     ipc_hand_started = false;
     ipc_hand_pose = {};
