@@ -331,9 +331,40 @@ class ManualControls(unittest.TestCase):
         self.assertEqual([x[0] for x in self.ops], ['arm','frame'])
         self.assertTrue(all(x[3:5]==[0.,0.] for x in self.ops))
 
+    def test_worker_report_gap_stops_then_rejoins_on_new_neutral(self):
+        p = self.port
+        self.out.teleop.events.feedback_until = self.now + .5
+        self.now += .213
+        self.command(.6)  # Input arrived before the next poll.
+        p.poll()
+        self.assertEqual([msg[0] for msg in self.ops], ['stop'])
+        self.assertEqual(self.ops[0][1:], [7, 0., 0., 0., self.now, 100.5])
+        self.assertEqual((p.owner, p.stop_state, p.closing), (None, 'stopping', False))
+        self.now += .02
+        def report(ack, still):
+            state = dict(phase='ready', at=self.now, ack=ack, still=still, rejoin_epoch=7)
+            p.link.recv.side_effect = [json.dumps(state).encode(), BlockingIOError()]
+            with patch('time.time', return_value=self.now):
+                p.poll()
+            self.command()
+        report(99., True)
+        report(p.request_at, False)
+        self.assertEqual(p.stop_state, 'stopping')
+        report(p.request_at, True)
+        self.assertEqual(p.stop_state, 'confirmed')
+        self.now += .01
+        self.command(.6)
+        self.assertEqual(len(self.ops), 1)
+        self.command()
+        self.assertEqual([msg[0] for msg in self.ops], ['stop', 'arm', 'frame'])
+        self.assertTrue(all(msg[3:5] == [0., 0.] for msg in self.ops))
+
     def test_worker_link_expiry(self):
         self.now += .201
         self.port.link.close = Mock()
+        self.port.poll()
+        self.assertEqual(self.port.stop_state, 'stopping')
+        self.now = 100.5
         self.port.poll()
         self.assertIsNone(self.port.link)
         self.assertEqual(self.port.stop_state, 'unconfirmed')
@@ -407,6 +438,11 @@ class Chassis(unittest.TestCase):
         self.assertEqual((p.phase,p.rejoin_epoch), ('stopping',7))
         self.assertIn('较早期限',p.reason)
         self.assertIn('258 ms',p.reason)
+        # The port can detect the missing report just after the worker
+        # has already stopped for the shared deadline.
+        p.packet('stop', 7, 0., 0., 0., self.now, 100.5)
+        self.assertEqual((p.phase, p.rejoin_epoch, p.ack), ('stopping', 7, self.now))
+        self.driver.request_stop.assert_called_once()
 
     def test_hard_gap_does_not_grant_same_session_rejoin(self):
         p = self.drive
@@ -414,3 +450,31 @@ class Chassis(unittest.TestCase):
         self.assertFalse(p.check_input(self.now, self.now))
         self.assertEqual((p.phase,p.rejoin_epoch), ('stopping',None))
         self.assertIn('达到上限',p.reason)
+
+    def test_report_gap_stop_requires_standstill_and_standby(self):
+        p, d = self.drive, self.driver
+        d._poll, d._send, d.transmit = Mock(), Mock(), Mock()
+        p.target = p.speed = (.1, 0.)
+        self.now += .213
+        p.packet('stop', 7, 0., 0., 0., self.now, 100.5)
+        self.assertEqual((p.phase, p.target, p.speed), ('stopping', (0.,0.), (0.,0.)))
+        d.request_stop.assert_called_once()
+        self.assertIsNone(p.report()['rejoin_epoch'])
+        self.now += .02
+        d.motion = self.now, self.now, (0.,0.)
+        p.tick()
+        self.assertEqual(p.phase, 'standby')
+        self.assertIsNone(p.report()['rejoin_epoch'])
+        self.now += .02
+        d.motion = self.now, self.now, (0.,0.)
+        d.system = self.now, self.now, (0,0,24.,0)
+        with patch('builtins.print'):
+            p.tick()
+        self.assertEqual((p.phase, p.report()['rejoin_epoch']), ('ready', 7))
+
+    def test_report_gap_cannot_rejoin_wrong_epoch_or_expired_stop(self):
+        for epoch, until in ((8,100.5), (7,100.), (7,0.)):
+            p = self.drive
+            p.epoch = 7
+            p.packet('stop', epoch, 0., 0., 0., self.now, until)
+            self.assertIsNone(p.rejoin_epoch)

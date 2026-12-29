@@ -7,6 +7,9 @@ import subprocess
 import time
 
 class BasePort:
+    REPORT_TIMEOUT = .20
+    REPORT_LOSS = .50
+
     def __init__(self, node):
         self.node = node
         self.root = Path(os.environ['V18_ROOT'])
@@ -55,12 +58,28 @@ class BasePort:
     def send(self, op, stamp=0., velocity=(0.,0.), idle_until=0.):
         if self.link is None:
             return
+        # An input callback can run before the next status poll.
+        if op not in ('stop', 'close') and not self.linked:
+            self._check_link(time.monotonic())
+            return
         try:
             if op in ('arm','stop'):
                 self.request_at=time.monotonic()
             self.link.send(json.dumps((op,self.owner,stamp,*velocity,self.request_at,idle_until),allow_nan=False).encode())
         except (OSError, ValueError) as exc:
             self.disconnect(str(exc))
+
+    def _check_link(self, now):
+        if self.link is None or (self.owner is None and self.stop_state != 'stopping'):
+            return
+        last = self.state.get('at', -1.)
+        if not last <= now < last + self.REPORT_LOSS:
+            self.disconnect('反馈中断')
+        elif self.owner is not None and now >= last + self.REPORT_TIMEOUT:
+            # Stop immediately, but keep the channel for the worker's
+            # standstill and standby acknowledgements. No motion lease.
+            self.stop(rejoin_until=last + self.REPORT_LOSS)
+            self.node.get_logger().warn('底盘反馈间断，已请求停车。确认待机后请回中摇杆。')
 
     def poll(self):
         if self.link is not None:
@@ -71,6 +90,10 @@ class BasePort:
                         self.disconnect('驱动通道退出')
                         break
                     state = json.loads(data)
+                    # A recovered report must not conceal the gap before it.
+                    self._check_link(state['at'])
+                    if self.link is None:
+                        break
                     if state.get('need_center') and not self.state.get('need_center'):
                         self.node.get_logger().info('底盘输入中断，停稳后请回中摇杆，再重新推动。')
                     if state['phase'] != self.state.get('phase'):
@@ -96,10 +119,12 @@ class BasePort:
                         if state['phase']=='fault':
                             self.stop_state='unconfirmed'
                             self.owner=None
-                        elif state['phase']=='ready' and state['ack']>=self.request_at:
+                        elif (state['phase']=='ready' and state['ack']==self.request_at
+                              and self.linked and state.get('still')):
                             # A brief input expiry can relinquish CAN while V18
                             # stays active. Only its confirmed stop permits a new join.
-                            if state.get('rejoin_epoch') is not None and state['rejoin_epoch']==self.joined_epoch:
+                            if (self.joined_epoch is not None and not self.closing
+                                    and state.get('rejoin_epoch')==self.joined_epoch==self.node.control_epoch):
                                 self.joined_epoch=None
                                 self.rejoin_after=time.time()
                             self.owner=self.request_at=None
@@ -111,8 +136,7 @@ class BasePort:
                 pass
             except (OSError, ValueError, KeyError) as exc:
                 self.disconnect(str(exc))
-        if (self.owner is not None or self.stop_state=='stopping') and self.link is not None and not self.linked:
-            self.disconnect('反馈中断')
+        self._check_link(time.monotonic())
         try:
             for _ in range(8):
                 line = self.cli.recv(128)
@@ -125,7 +149,8 @@ class BasePort:
 
     @property
     def linked(self):
-        return self.link is not None and 0 <= time.monotonic()-self.state.get('at',-1.) < .20
+        last = self.state.get('at', -1.)
+        return self.link is not None and last <= time.monotonic() < last + self.REPORT_TIMEOUT
 
     def pause_input(self):
         self.input_stamp=None
@@ -187,11 +212,11 @@ class BasePort:
             self.send('body' if body_only else 'frame',stamp,velocity,
                       idle_until if eligible else 0.)
 
-    def stop(self):
+    def stop(self, *, rejoin_until=0.):
         self.input_stamp=None
         if self.owner is not None:
             self.stop_state='stopping'
-            self.send('stop')
+            self.send('stop', idle_until=rejoin_until)
         self.owner = None
 
     def close(self):

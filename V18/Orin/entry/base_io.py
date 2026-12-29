@@ -188,7 +188,18 @@ class Drive:
             self.ack = token
         if op in ('stop','close'):
             self.closing |= op=='close'
-            self.halt()
+            # A report-gap stop carries a deadline only for retaining the
+            # same epoch's rejoin permission. Always drop the velocity now.
+            short_gap = False
+            if not self.closing and epoch is not None and token is not None and idle_until:
+                mono = self.clock()
+                short_gap = (token <= mono < idle_until <= token + GAP_LIMIT
+                             and 0 <= mono-self.received < GAP_LIMIT
+                             and 0 <= self.d.now()-self.last < GAP_LIMIT)
+                if short_gap and self.epoch is None and self.rejoin_epoch == epoch:
+                    # The worker's own input expiry already initiated this stop.
+                    return
+            self.halt(short_gap=short_gap and self.epoch == epoch)
             return
         if op in ('watch','pause','park'):
             if self.epoch is None or self.closing:
