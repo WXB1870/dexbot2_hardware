@@ -12,17 +12,28 @@ int main() {
     assert(arm_feedback_rad_s(-33110, -1) == speed);
     assert(std::isnan(arm_feedback_rad_s(0, 0)));
     assert(std::isnan(arm_feedback_rad_s(1, 1.5)));
-    assert(std::abs(tihu_feedback_rad_s(65536, 100, 0, -1) / RAD + 3.6) < 1e-10);
-    assert(std::abs(tihu_feedback_rad_s(-65536, 50, 0, -1) / RAD - 7.2) < 1e-10);
-    assert(std::isnan(tihu_feedback_rad_s(0, 0, 0, 1)));
-    assert(std::isnan(tihu_feedback_rad_s(0, 100, 1, 1)));
-    assert(std::isnan(tihu_feedback_rad_s(0, 100, 0, 0)));
-    // Same physical motion encoded independently by 0x6064 and 0x606C.
+    assert(std::abs(tihu_output_deg_s(65536, 100) - 3.6) < 1e-10);
+    assert(std::isnan(tihu_output_deg_s(0, 0)));
     for (int sign : {-1, 1}) {
         const double arm_diff = sign * (32768. / 65536.) * RAD / .020;
-        const double tihu_diff = sign * (128. / 262144.) * 360 * RAD / .025;
         assert(std::abs(arm_feedback_rad_s(25000, sign) - arm_diff) < 1e-12);
-        assert(std::abs(tihu_feedback_rad_s(128000, 100, 0, sign) - tihu_diff) < 1e-12);
+        TihuVelocity t;
+        assert(std::isnan(t.rad_s));
+        const double count = 360 * RAD / 262144.;
+        t.observe(0, .001, sign);
+        t.observe(count / .001, .001, sign);
+        assert(sign * t.rad_s > 0 && std::abs(t.rad_s) < .005);
+        // Sustained motion still appears even if the motor PDO reports zero.
+        for (int i=0; i<200; ++i) t.observe(i%3 ? 0 : count / .001, .001, sign);
+        assert(sign * t.rad_s > .005);
+        t.observe(NAN, .001, sign);
+        assert(std::isnan(t.rad_s));
+        t.observe(128 * count / .025, .025, sign);
+        assert(std::abs(t.rad_s - sign * 7.03125 * RAD) < 1e-12);
+        t.observe(0, 0, sign);
+        assert(std::isnan(t.rad_s));
+        t.observe(0, .001, 0);
+        assert(std::isnan(t.rad_s));
     }
     ArmSpeedStats stats;
     Feedback fb{};

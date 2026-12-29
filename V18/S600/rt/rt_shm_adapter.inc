@@ -17,6 +17,7 @@ static robot_ipc::Limits ipc_limits;
 static robot_ipc::Gate ipc_gate;
 static robot_ipc::Feedback ipc_feedback;
 static robot_ipc::ArmSpeedStats ipc_speed_stats;
+static robot_ipc::TihuVelocity ipc_tihu_velocity[NUM_TIHU_JOINTS];
 static std::atomic<int> ipc_arm_request{0};
 static std::atomic<int> ipc_cli_armed{0};
 static robot_ipc::SoftImpedance ipc_soft;
@@ -730,7 +731,7 @@ static void ipc_publish(uint64_t now, bool stopping = false)
             const auto *in = (const tihu_inputs_t *)ec_slave[TIHU_SLAVES[j]].inputs;
             if (!in || !std::isfinite(ipc_feedback.position[robot_ipc::BODY_BEGIN + j])) continue;
             const auto axis = robot_ipc::BODY_BEGIN + j;
-            ipc_feedback.velocity[axis] = tihu_velocity_in_mech_frame(j, *in);
+            ipc_feedback.velocity[axis] = ipc_tihu_velocity[j].rad_s;
             if (!std::isfinite(ipc_feedback.velocity[axis])) continue;
             ipc_feedback.velocity_mask |= uint64_t{1} << axis;
         }

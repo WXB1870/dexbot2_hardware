@@ -305,7 +305,6 @@ static std::atomic<int> g_tihu_soft_limit_reported[NUM_TIHU_JOINTS];
 #define TIHU_SOFT_LIMIT_MARGIN_DEG 0.05
 static std::atomic<int32_t> g_tihu_feedback_position_counts[NUM_TIHU_JOINTS];
 static std::atomic<int32_t> g_tihu_feedback_velocity_counts[NUM_TIHU_JOINTS];
-static std::atomic<float> g_tihu_feedback_posdiff_vel_deg_s[NUM_TIHU_JOINTS];
 static int16_t g_tihu_csp_pid_readback[NUM_TIHU_JOINTS][4] = {{0}};
 static int g_tihu_csp_pid_readback_valid[NUM_TIHU_JOINTS] = {0};
 #ifdef ARM_CSP_MBX_SLICED_PROBE
@@ -359,8 +358,6 @@ static bool g_csp_tuned_defaults = true;
  * position build assumes 0x2016=0 (outer-encoder full closed loop,
  * 262144 count/rev).  0x606C is different: it is motor-side 16-bit encoder
  * count/s and therefore also needs the reduction ratio from 0x200E:02. */
-static uint16_t g_tihu_position_control_mode[NUM_TIHU_JOINTS] = {0};
-static int g_tihu_position_control_mode_valid[NUM_TIHU_JOINTS] = {0};
 static int32_t g_tihu_reduction_ratio[NUM_TIHU_JOINTS] = {0};
 static int g_tihu_reduction_ratio_valid[NUM_TIHU_JOINTS] = {0};
 
@@ -505,14 +502,6 @@ static double tihu_raw_to_mech_deg(int j, int32_t raw)
         g_tihu_mech_zero_count[j].load(std::memory_order_relaxed);
     return (double)sign * (double)((int64_t)raw - (int64_t)zero) *
            360.0 / TIHU_ENCODER_COUNTS_PER_REV;
-}
-
-static double tihu_velocity_in_mech_frame(int joint, const tihu_inputs_t& input)
-{
-    if (!g_tihu_position_control_mode_valid[joint] || !g_tihu_reduction_ratio_valid[joint] ||
-        !g_tihu_mech_zero_valid[joint].load(std::memory_order_relaxed)) return NAN;
-    return robot_ipc::tihu_feedback_rad_s(input.velocity, g_tihu_reduction_ratio[joint],
-        g_tihu_position_control_mode[joint], g_tihu_mech_sign[joint].load(std::memory_order_relaxed));
 }
 
 static int tihu_mech_deg_to_raw(int j, double mech_deg, int32_t *raw)
@@ -3981,8 +3970,6 @@ static int configure_all_tihu_pdo(void)
         const int hardware_ok = sdo_diagnostic_read_string(
             slave, 0x1009, 0x00, hardware, sizeof(hardware)) == 0;
 
-        g_tihu_position_control_mode[j] = position_mode;
-        g_tihu_position_control_mode_valid[j] = mode_ok;
         g_tihu_reduction_ratio[j] = reduction_ratio;
         g_tihu_reduction_ratio_valid[j] = ratio_ok && reduction_ratio > 0;
 
@@ -5487,6 +5474,7 @@ static void *ecat_loop(void *ptr)
             tihu_outputs_t *out = (tihu_outputs_t *)ec_slave[slave].outputs;
             tihu_inputs_t  *in  = (tihu_inputs_t  *)ec_slave[slave].inputs;
             if (!out || !in) {
+                ipc_tihu_velocity[j] = {};
                 tihu_all_enabled = 0;
                 all_enabled = 0;
                 continue;
@@ -5496,6 +5484,7 @@ static void *ecat_loop(void *ptr)
             const float actual_current_a = tihu_actual_current_a(in);
             const int32_t velocity_raw = in->velocity;
             float position_diff_vel_rad_s = 0.0f;
+            bool have_delta = false;
             int position_sample_accepted = 1;
             const double position_dt_sec = tihu_accepted_position_valid[j] ?
                 t_now - tihu_accepted_position_time[j] : 0.0;
@@ -5607,6 +5596,7 @@ static void *ecat_loop(void *ptr)
                     position_diff_vel_rad_s = (float)(
                         (double)delta_counts / TIHU_ENCODER_COUNTS_PER_RAD /
                         position_dt_sec);
+                    have_delta = true;
                     tihu_accepted_position[j] = in->position;
                     tihu_accepted_position_time[j] = t_now;
                     tihu_position_jump_cycles[j] = 0;
@@ -5620,9 +5610,12 @@ static void *ecat_loop(void *ptr)
                                              std::memory_order_relaxed);
             g_tihu_feedback_valid[j].store(position_sample_accepted,
                                            std::memory_order_relaxed);
-            g_tihu_feedback_posdiff_vel_deg_s[j].store(
-                position_diff_vel_rad_s * (float)(180.0 / M_PI),
-                std::memory_order_relaxed);
+            // First samples, startup rebases and rejected jumps have no velocity.
+            if (have_delta && g_tihu_mech_zero_valid[j].load(std::memory_order_relaxed))
+                ipc_tihu_velocity[j].observe(position_diff_vel_rad_s, position_dt_sec,
+                    g_tihu_mech_sign[j].load(std::memory_order_relaxed));
+            else
+                ipc_tihu_velocity[j] = {};
             /* 0x606C's engineering unit is not established by the position
              * scale documentation.  Use measured delta(0x6064)/delta(t) for
              * motion safety and keep 0x606C raw as a diagnostic channel. */
@@ -6412,7 +6405,7 @@ static int dual_arm_enddrag_test(char *ifname, const char *urdf_path)
         g_tihu_feedback_valid[i].store(0);
         g_tihu_feedback_position_counts[i].store(0);
         g_tihu_feedback_velocity_counts[i].store(0);
-        g_tihu_feedback_posdiff_vel_deg_s[i].store(0.0f);
+        ipc_tihu_velocity[i] = {};
         g_tihu_mech_zero_count[i].store(0);
         g_tihu_mech_zero_valid[i].store(0);
         g_tihu_mech_sign[i].store(1);

@@ -11,14 +11,24 @@ inline double arm_feedback_rad_s(int32_t raw, double sign) noexcept {
     return sign * double(raw) / ARM_606C_PER_DEG_S * RAD;
 }
 
+// Motor-side 0x606C is diagnostic only. Its scale is not verified on all four axes.
 inline double tihu_output_deg_s(int32_t raw, int32_t ratio) noexcept {
     return ratio > 0 ? double(raw) * 360. / (65536. * ratio) : NAN;
 }
 
-inline double tihu_feedback_rad_s(int32_t raw, int32_t ratio, int mode, int sign) noexcept {
-    if (mode != 0 || (sign != 1 && sign != -1)) return NAN;
-    return sign * tihu_output_deg_s(raw, ratio) * RAD;
-}
+// RT-owned. At 1 kHz a single outer encoder count is 0.024 rad/s.
+// Smooth only the published velocity over one nominal bridge period.
+struct TihuVelocity {
+    double rad_s = NAN;
+    void observe(double diff_rad_s, double dt, int sign) noexcept {
+        if (!std::isfinite(diff_rad_s) || !std::isfinite(dt) || dt <= 0 || (sign != 1 && sign != -1)) {
+            rad_s = NAN;
+            return;
+        }
+        const double v = sign * diff_rad_s;
+        rad_s = std::isfinite(rad_s) ? rad_s + dt / (.010 + dt) * (v - rad_s) : v;
+    }
+};
 
 // RT-owned diagnostic. Count cycles, not joints. No action on a shadow crossing.
 struct ArmSpeedStats {
