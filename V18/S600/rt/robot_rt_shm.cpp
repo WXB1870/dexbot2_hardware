@@ -118,12 +118,7 @@ static std::atomic<int> g_arm_csp_kp_applied[NUM_JOINTS]{};
 static std::atomic<int> g_arm_csp_kp_may_have_changed[NUM_JOINTS]{};
 static int g_arm_csp_quiesce_cycles = 0; // RT thread only
 static bool g_arm_csp_all_matched_rt = false, g_arm_csp_all_zero_rt = true;
-/* Console `csp speed`: arm profile speed limit for drive position mode, in
- * centi-deg/s. Acceleration follows as 2x speed per second, which keeps the
- * profile's accel and braking time constants at 0.5 s. Default 2 deg/s. */
-static constexpr int ARM_CSP_SPEED_MIN_CDEG = 0;
-static constexpr int ARM_CSP_SPEED_MAX_CDEG = 8000;
-static std::atomic<int> g_arm_csp_speed_cdeg{200};
+static std::atomic<uint64_t> g_arm_csp_profile{robot_ipc::arm_profile(200, 400)};
 /* Deadzone/friction FF fade for drive position mode: 0↔1 over 200 cycles. */
 static constexpr double ARM_CSP_DZ_FADE_PER_CYCLE = 1.0 / 200.0;
 /* In drive position mode the ±bc direction comes from the RT profile's
@@ -7658,7 +7653,7 @@ int main(int argc, char *argv[])
         if (right_arm_pdo)
             ipc_right_arm_pdo.open(shm_name + robot_ipc::RIGHT_ARM_PDO_SUFFIX, true);
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
-        robot_ipc::advertise_drive_csp_feedback(*ipc_mapping.get());
+        __atomic_store_n(&ipc_mapping.get()->reserved[2], g_arm_csp_profile.load(), __ATOMIC_RELEASE);
 #endif
         if (g_dexhand_position_poses) ipc_mapping.get()->reserved[1] = hand_profiles.mask ? (robot_ipc::STREAM_TAG | hand_profiles.mask) : robot_ipc::HAND_POSE_TAG;
         if (ipc_allow_release) {

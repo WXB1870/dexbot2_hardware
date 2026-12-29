@@ -1,5 +1,6 @@
 """Run from V18 with PYTHONPATH=Orin:Orin/entry:Orin/bindu:Orin/input."""
 import json
+import math
 import sys
 import unittest
 from unittest.mock import Mock, patch
@@ -8,6 +9,7 @@ from types import SimpleNamespace as NS
 from dexbot2_hardware.device import Dexbot2RtObserver, receipt_state
 from dexbot2_hardware.whole_body import BasePort
 from dexbot2_hardware.body_controls import BodyControls
+from dexbot2_hardware.position_loop import close_position_loop
 from base_io import Drive
 
 # Import production control methods without a ROS node or the native planner.
@@ -58,6 +60,38 @@ class Receipts(unittest.TestCase):
         for ns, state in ((-1001,'future'), (-1000,'ok'), (100000000,'ok'), (100000001,'late'),
                           (199999999,'late'), (200000000,'expired'), (213000000,'expired')):
             self.assertEqual(receipt_state(s, (1,2), self.origin+ns, .1), state)
+
+
+class PositionBudget(unittest.TestCase):
+    def step(self, last, goal, rt, real, speed=2., accel=4.):
+        def arm(x):
+            return {'j':math.radians(x)}
+        result = close_position_loop([['j']], {'j':(-2.,2.)}, arm(30), arm(last), arm(goal),
+                                     arm(rt), arm(real), .02, math.radians(3),
+                                     arm_profile=(math.radians(speed), math.radians(accel)))
+        return math.degrees(result['j'])
+
+    def test_queue_and_reverse(self):
+        q = 0.
+        for i in range(200):
+            rt = i*.02
+            q = self.step(q, q+.6, rt, rt)
+            self.assertLessEqual(q-rt,1.+1e-9)
+        self.assertLess(self.step(q,q-.6,rt,rt),q)
+        self.assertAlmostEqual(self.step(q,q+.6,rt,rt,0,0),rt)
+        self.assertAlmostEqual(self.step(0,1,0,0,30,300),.6)
+
+    def test_field_cases(self):
+        for goal, rt, actual, v, a, bound in [(23.33,76.20,76.27,2,4,1),
+                                             (-36.508,-5.31,-5.188,2,4,1),
+                                             (-48.952,-55.205,-56.867,30,300,3)]:
+            q = self.step(goal,goal,rt,actual,v,a)
+            self.assertLessEqual(abs(q-rt),bound+1e-9)
+            self.assertTrue(min(goal,rt) <= q <= max(goal,rt))
+
+    def test_invalid_profile(self):
+        with self.assertRaises(ValueError):
+            self.step(0,1,0,0,1,0)
 
 
 class BaseRecovery(unittest.TestCase):

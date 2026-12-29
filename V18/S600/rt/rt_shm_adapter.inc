@@ -127,12 +127,9 @@ static bool ipc_configure_limits()
     }
     return true;
 }
-// Only the selected 30 deg/s drive-position stream uses the lab acceleration.
-static constexpr double profile_accel_deg_s2(uint64_t mode, double speed) {
-    return mode == 2 && speed == 30.0 ? 300.0 : 2.0 * speed;
-}
-static_assert(profile_accel_deg_s2(2,30)==300 && profile_accel_deg_s2(1,30)==60);
-static_assert(profile_accel_deg_s2(2,2)==4 && profile_accel_deg_s2(2,0)==0);
+#ifdef ARM_CSP_ALL_SWITCH_PROBE
+#include "profile18.inc"
+#endif
 static double ipc_arm_velocity_rad_s(std::size_t joint, const inputs_t& in)
 {
     return RVIZ_SIGN[joint] * double(in.velocity) / DEG_SCALE * robot_ipc::RAD;
@@ -374,9 +371,13 @@ static void ipc_prepare(uint64_t now)
         }
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
         {
-            const double speed_deg_s = g_arm_csp_speed_cdeg.load(std::memory_order_acquire) / 100.0;
+            const auto profile = g_arm_csp_profile.load(std::memory_order_acquire);
+            const double speed_deg_s = robot_ipc::profile_speed(profile);
             ipc_soft.csp_speed = speed_deg_s * robot_ipc::RAD;
-            ipc_soft.csp_accel = profile_accel_deg_s2(ipc_gate.accepted.arm_mode, speed_deg_s) * robot_ipc::RAD;
+            ipc_soft.csp_accel = (ipc_gate.accepted.arm_mode == 2 ? robot_ipc::profile_accel(profile)
+                                                                : 2.*speed_deg_s) * robot_ipc::RAD;
+            if (robot_ipc::drive_profile(*ipc_mapping.get()) != profile)
+                __atomic_store_n(&ipc_mapping.get()->reserved[2], profile, __ATOMIC_RELEASE);
         }
 #endif
         if (!ipc_soft.step(ipc_gate.accepted, ipc_actual, velocity, ipc_limits)) {
@@ -886,19 +887,17 @@ static bool ipc_cli(char *line)
     if (std::strncmp(line, "csp speed", 9) == 0 &&
         (line[9] == '\0' || line[9] == ' ' || line[9] == '\t' ||
          line[9] == '\r' || line[9] == '\n')) {
-        double speed = NAN;
+        uint64_t profile = 0;
         char extra = 0;
-        const int n = std::sscanf(line + 9, " %lf %c", &speed, &extra);
         const bool show = std::sscanf(line + 9, " %c", &extra) < 1;
-        if (!show && !(n == 1 && speed * 100.0 >= ARM_CSP_SPEED_MIN_CDEG &&
-                       speed * 100.0 <= ARM_CSP_SPEED_MAX_CDEG)) {
-            printf("用法: csp speed | csp speed <%.1f..%.1f>（双臂限速deg/s，位置模式30时加速度300，其余为2倍）\n",
-                   ARM_CSP_SPEED_MIN_CDEG / 100.0, ARM_CSP_SPEED_MAX_CDEG / 100.0);
+        if (!show && !parse_arm_profile(line+9, profile)) {
+            printf("速度或加速度无效。仅填速度时，加速度为速度数值的两倍。\n");
             return true;
         }
-        if (!show) g_arm_csp_speed_cdeg.store(int(std::lround(speed * 100.0)), std::memory_order_release);
-        const double now = g_arm_csp_speed_cdeg.load(std::memory_order_acquire) / 100.0;
-        printf("CSP双臂限速 %.2f deg/s，模式2加速度 %.2f deg/s^2（14轴共用，其他模式为速度数值的2倍）\n", now, profile_accel_deg_s2(2, now));
+        if (!show) g_arm_csp_profile.store(profile, std::memory_order_release);
+        const auto now = g_arm_csp_profile.load(std::memory_order_acquire);
+        printf("CSP双臂限速 %.2f deg/s，模式2加速度 %.2f deg/s^2\n",
+               robot_ipc::profile_speed(now), robot_ipc::profile_accel(now));
         return true;
     }
     if (std::strncmp(line, "csp ff", 6) == 0 &&
@@ -1094,7 +1093,7 @@ static bool ipc_cli(char *line)
                "hand status 手反馈 | m 0/1 零力开关 | tb 偏置标定 | h 帮助\n"
                "复位/m/tb仅未接管时可用；运动目标全部来自ROS2，Ctrl-C也可停机。\n");
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
-        printf("csp speed 查看双臂限速deg/s（默认2，模式2且30时加速度300，其余为2倍）\n");
+        printf("csp speed [速度deg/s [位置模式加速度deg/s^2]] 默认2/4，单参数按2倍计算\n");
         printf("csp ff [L1..R7] [0..1] 查看/设置驱动位置模式的参考方向摩擦前馈（bc比例），接管中也可用\n");
 #ifdef ARM_CSP_MBX_SLICED_PROBE
         printf("csp kd [L1..R7] [0..%d|drag] 查看/设置驱动位置模式的驱动Kd，接管中也可用\n", ARM_CSP_KD_MAX);

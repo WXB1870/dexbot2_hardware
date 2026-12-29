@@ -970,16 +970,21 @@ class Dexbot2Real(Dexbot2Node):
 
     def _observe_feedback(self, msg):
         exact = getattr(msg, 'accepted_stamp_ns', None)
+        arm_profile = None
         if exact is not None:
+            arm_profile = (msg.arm_speed_rad_s, msg.arm_accel_rad_s2)
             msg = msg.feedback
         try:
             if self.observer.observe(msg, self.get_clock().now().nanoseconds, time.monotonic(),
-                                     accepted_ns=exact) is False:
+                                     accepted_ns=exact, arm_profile=arm_profile) is False:
                 return
         except (KeyError, ValueError) as exc:
             self.observer.sample = None
             if self.command_pub is not None:
                 self._abort(str(exc))
+            elif str(exc) == 'DEXBOT2_RT_PROFILE_INVALID':
+                self.get_logger().error('未获得双臂速度和加速度，请核对 S600 RT 与桥的版本',
+                                        throttle_duration_sec=10.)
             return
         sample = self.observer.sample
         if self.real_session.phase in ('holding', 'active', 'stopping') and (

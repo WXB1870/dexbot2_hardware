@@ -167,6 +167,7 @@ class Dexbot2RtFeedback:
     reference: dict | None
     velocities: dict = field(default_factory=dict)
     source_stamp_ns: int = 0  # unmodified bridge stamp, for ordering and diagnostics
+    arm_profile: tuple[float, float] | None = None
 
     @property
     def measured_at(self):
@@ -210,10 +211,15 @@ class Dexbot2RtObserver:
             for name, (channel, scale, offset) in device.mapping.transforms.items()
         }
 
-    def observe(self, msg, wall_ns, mono, *, accepted_ns=None):
+    def observe(self, msg, wall_ns, mono, *, accepted_ns=None, arm_profile=None):
         if not msg.alive:
             self.sample = None
             return
+        if arm_profile is not None:
+            speed, accel = arm_profile
+            if (not 0 <= speed <= math.radians(80.) or not 0 <= accel <= math.radians(300.)
+                    or (speed == 0.) != (accel == 0.)):
+                raise ValueError('DEXBOT2_RT_PROFILE_INVALID')
         stamp = msg.joints.header.stamp
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
         age = (wall_ns - stamp_ns) * 1e-9
@@ -308,7 +314,10 @@ class Dexbot2RtObserver:
         self.sample = Dexbot2RtFeedback(control_ns * 1e-9, msg.rt_ns, identity,
                                        msg.upstream_stamp_ns, accepted_stamp, msg.arm_csp_mask,
                                        gains, status, msg.hand_pose, tuple(msg.right_hand),
-                                       measured, positions, reference, velocities, stamp_ns)
+                                       measured, positions, reference, velocities, stamp_ns, arm_profile)
+        if arm_profile is not None and (previous is None or previous.arm_profile != arm_profile):
+            trace.mark('rt_arm_profile', self.sample.stamp, rt_ns=msg.rt_ns,
+                       speed_rad_s=speed, accel_rad_s2=accel)
         self.expires_at = mono + self.age_limit - max(age, 0.)
 
     def latest(self, mono):

@@ -161,11 +161,27 @@ struct alignas(64) Region {
 };
 
 constexpr uint64_t DRIVE_CSP_FEEDBACK_TAG = 0x44584353504b5031ULL;
+// ABI 5 extension of the drive CSP capability word. The low two uint16s
+// advertise the active reference limits in centidegrees/s and /s^2.
+// No change to Slot layout, raw drive gains, hand or release capabilities.
+constexpr uint64_t DRIVE_PROFILE_TAG = 0x4458503200000000ULL;
+inline constexpr uint64_t arm_profile(unsigned speed, unsigned accel) noexcept {
+    return DRIVE_PROFILE_TAG | (uint64_t(speed) << 16) | accel;
+}
+inline constexpr bool has_arm_profile(uint64_t word) noexcept {
+    return (word >> 32) == (DRIVE_PROFILE_TAG >> 32);
+}
+inline constexpr double profile_speed(uint64_t word) noexcept { return ((word >> 16) & 65535) * .01; }
+inline constexpr double profile_accel(uint64_t word) noexcept { return (word & 65535) * .01; }
+inline uint64_t drive_profile(const Region& r) noexcept {
+    return __atomic_load_n(&r.reserved[2], __ATOMIC_ACQUIRE);
+}
 inline void advertise_drive_csp_feedback(Region& r) noexcept {
     __atomic_store_n(&r.reserved[2], DRIVE_CSP_FEEDBACK_TAG, __ATOMIC_RELEASE);
 }
 inline bool drive_csp_feedback_available(const Region& r) noexcept {
-    return __atomic_load_n(&r.reserved[2], __ATOMIC_ACQUIRE) == DRIVE_CSP_FEEDBACK_TAG;
+    const auto word = drive_profile(r);
+    return word == DRIVE_CSP_FEEDBACK_TAG || has_arm_profile(word);
 }
 
 // Pure, bounded RT-side authorization/watchdog. Invalid packets latch a fault

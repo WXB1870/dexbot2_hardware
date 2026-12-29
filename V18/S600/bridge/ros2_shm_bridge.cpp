@@ -349,6 +349,9 @@ class Bridge final : public rclcpp::Node {
                 soem_shm_control::msg::ControlFeedback frame;
                 frame.feedback = std::move(observation);
                 frame.accepted_stamp_ns = accepted_stamp;
+                const auto profile = drive_profile(*map_.get());
+                frame.arm_speed_rad_s = has_arm_profile(profile) ? profile_speed(profile) * RAD : -1.;
+                frame.arm_accel_rad_s2 = has_arm_profile(profile) ? profile_accel(profile) * RAD : -1.;
                 control_feedback_->publish(frame);
             }
         }

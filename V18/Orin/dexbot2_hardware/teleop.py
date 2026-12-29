@@ -1200,7 +1200,7 @@ class Dexbot2BimanualTeleop:
             target = close_position_loop(
                 groups, self.arm_limits, self.arm_speed, reference, target, feedback.reference,
                 feedback.positions, min(.1, stamp-execution.last_observed),
-                execution.engine.io.real_session.MAX_ARM_LEAD)
+                execution.engine.io.real_session.MAX_ARM_LEAD, arm_profile=getattr(feedback, 'arm_profile', None))
         return target, tuple(n for group in groups for n in group) + tuple(plan or ())
 
     def _superseded(self, origin, requested, latest):
