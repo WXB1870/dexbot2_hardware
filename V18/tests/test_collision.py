@@ -389,6 +389,15 @@ class Collision(unittest.TestCase):
                 self.assertGreater(scale, 0.)
                 self.assertFalse(self.g.contacts(self.g.vector({**pose, **result})))
 
+    def test_constant_segment_and_returning_spline(self):
+        segment = Mock()
+        segment.sample.side_effect = lambda t: NS(q=(t,))
+        samples = self.guard._segment_points
+        segment.describe.return_value = [(0., 1., 0., None, ((.1, .1, .1, .1),))]
+        self.assertEqual(list(samples(segment, 0., .01)), [(1.,)])
+        segment.describe.return_value = [(0., 1., 0., None, ((.1, .2, .2, .1),))]
+        self.assertGreater(len(list(samples(segment, 0., .01))), 1)
+
     def test_only_identical_straight_paths_are_shared(self):
         guard = self.guard
         zeros = np.zeros(19)

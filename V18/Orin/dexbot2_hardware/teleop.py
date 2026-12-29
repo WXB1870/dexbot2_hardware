@@ -127,6 +127,7 @@ class TeleopGeometry:
         left, right = np.array([(a, b) for a, b, _ in self.pairs]).T
         # Include configured collision margins and a numerical tolerance.
         padding = np.maximum(0., margins)[:, None] + 1e-8
+        self._pair_padding = padding[:, 0].tolist()
         self._radii = np.linalg.norm(np.maximum(abs(lower),abs(upper)),axis=1)
         self._aabb = ((lower + upper) * .5, (upper - lower) * .5, left, right, padding)
 
@@ -234,7 +235,7 @@ class TeleopGeometry:
             # force distance queries for all its other component pairs.
             travel = self._group_reach @ np.abs(q-last)
             remaining = remaining - travel[self._group]
-            ids = np.flatnonzero(~(remaining > 0.))
+            ids = (~(remaining > 0.)).nonzero()[0]
             if not ids.size:
                 self._window = q.copy(), remaining, exact
                 return exact, False
@@ -243,7 +244,7 @@ class TeleopGeometry:
         if placed:
             self.pin.updateGeometryPlacements(self.model, self.data, self.geometry, self.geometry_data, q)
             remaining = self._box_gaps()
-            ids = np.flatnonzero(~(remaining > 0.)).tolist()
+            ids = (~(remaining > 0.)).nonzero()[0].tolist()
             active = set()
         else:
             ids = ids.tolist()
@@ -255,9 +256,11 @@ class TeleopGeometry:
                 self.pin.updateGeometryPlacements(self.model, self.data, self.outer, self.outer_data)
             else:
                 self.pin.updateGeometryPlacements(self.model, self.data, self.outer, self.outer_data, q)
+            query, outer, data = self.pin.computeDistance, self.outer, self.outer_data
+            padding = self._pair_padding
             for i in ids:
-                distance = self.pin.computeDistance(self.outer, self.outer_data, i).min_distance
-                gap = distance - self._aabb[-1][i,0] - 1.e-5
+                distance = query(outer, data, i).min_distance
+                gap = distance - padding[i] - 1.e-5
                 if not math.isfinite(gap) or gap <= 0.:
                     active.add(i)
                     gap = .01  # Refresh classification after 1 cm, never skip the exact test.
@@ -718,21 +721,23 @@ class TeleopCollisionGuard:
               lagging=None, midpoint=False, point_reference=None):
         step = (self.config['collision_recovery']['joint_sample_step_rad'] if recovery else
                 self.config['collision_joint_step_rad'])
+        indices = np.asarray(self.indices)
         q = measured.copy()
-        start = measured[self.indices]
+        start = measured[indices]
         goal = np.array([target[n] for n in self.names])
         if recovery is None:
             # Reject an invalid endpoint before spending the budget on a long curve.
-            q[self.indices] = goal
+            q[indices] = goal
             self._check(q, deadline, None, clear)
         segment, switch = preview(target) if preview else (None, 0.)
         switch = max(segment.start, switch) if segment else switch
         initial = np.asarray(segment.sample(switch).q) if segment else np.array([reference[n] for n in self.names])
-        count = max(1, math.ceil(np.max(np.abs(initial - start)) / step))
+        delta = initial - start
+        count = max(1, math.ceil(np.abs(delta).max() / step))
         if midpoint and segment is not None:
             count += count % 2
         for part in range(1, count + 1):
-            q[self.indices] = start + part / count * (initial - start)
+            q[indices] = start + part / count * delta
             # On the measured-to-RT chord only, a lagging RT pair may appear
             # once. Once seen, the usual no-reentry rule applies again.
             if lagging:
@@ -745,10 +750,10 @@ class TeleopCollisionGuard:
         else:
             points = self._line_points(initial, goal, step, midpoint)
         for point in points:
-            q[self.indices] = point
+            q[indices] = point
             self._check(q, deadline, recovery, clear)
 
-        if point_reference is not None:
+        if point_reference is not None and not (reference == target == point_reference):
             # One candidate, one sampling step. A spline never certifies a
             # straight chord. Only merge identical straight starts, and keep
             # recovery's ordered contact observations completely separate.
@@ -759,20 +764,20 @@ class TeleopCollisionGuard:
                 checked.add(start.tobytes())
             for source in (reference, point_reference):
                 origin = np.array([source[n] for n in self.names], dtype=float)
-                q[self.indices] = origin
+                q[indices] = origin
                 self._check(q, deadline, None, clear)
                 key = origin.tobytes()
                 if key in checked:
                     continue
                 checked.add(key)
                 for point in self._line_points(origin, goal, step, False):
-                    q[self.indices] = point
+                    q[indices] = point
                     self._check(q, deadline, None, clear)
 
     @staticmethod
     def _line_points(start, goal, step, midpoint):
         delta = goal - start
-        count = max(1, math.ceil(np.max(np.abs(delta)) / step))
+        count = max(1, math.ceil(np.abs(delta).max() / step))
         if midpoint:
             count += count % 2
         for i in range(1, count + 1):
@@ -787,7 +792,11 @@ class TeleopCollisionGuard:
             # The derivative is a Bernstein curve, bounded by its control points.
             # Merge only equal-degree axes; preserve the exact speed and sampling bound.
             degree = len(controls[0]) - 1
-            if all(len(axis) == degree + 1 for axis in controls):
+            # Pinned RT segments have constant Bernstein controls. Equal
+            # endpoints alone cannot prove that a spline stays at rest.
+            if all(isinstance(axis, tuple) and axis.count(axis[0]) == len(axis) for axis in controls):
+                speed = 0.
+            elif all(len(axis) == degree + 1 for axis in controls):
                 speed = degree * np.max(np.abs(np.diff(controls, axis=1))) / (source_duration or duration)
             else:
                 speed = max((len(axis) - 1) * np.max(np.abs(np.diff(axis))) / (source_duration or duration)
