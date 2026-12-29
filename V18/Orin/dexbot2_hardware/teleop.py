@@ -663,6 +663,7 @@ class TeleopSolver:
 
 class TeleopCollisionGuard:
     shin_pairs = {('xiaotui_Link', side+'_hand'): side for side in ('left', 'right')}
+    right_lift = {'right_joint2': -1., 'right_joint1': .4}
 
     def __init__(self, urdf, config, profile):
         self.geometry = TeleopGeometry(urdf, Path(urdf).parent / config['collision_urdf'])
@@ -853,7 +854,7 @@ class TeleopCollisionGuard:
         scale = float(np.linalg.norm(allowed)/np.linalg.norm(step))
         return {n:origin[n]+d for n,d in zip(self.names,allowed)}, scale
 
-    def _contact_path(self, feedback, reference, target, preview, deadline, retreat, collision, lift):
+    def _contact_path(self, feedback, reference, target, preview, deadline, retreat, collision, lift, assist_speed):
         """Constrain current contacts. Only compare samples along the path being checked."""
         from bindu_kinematics.tool_geometry import InitialSelfCollisionRecovery
         rt, requested, dt = retreat
@@ -925,9 +926,6 @@ class TeleopCollisionGuard:
             return hold, 0., reason
         constraints = self._normal_limits(measured,hold,dt,actual,anchor,ref,trial)
         trial, factor = self._limit_step(hold,trial,constraints)
-        if trial == hold:
-            deadline.check(time.monotonic())
-            return hold, 0., reason
 
         def permits(candidate):
             # Check both full-body paths. Start the second from feedback, with
@@ -949,6 +947,26 @@ class TeleopCollisionGuard:
             deadline.check(time.monotonic())
             return True
 
+        # A pure outward J2 request can close some right hand/shin normals.
+        # Try the takeover direction only while the operator asks to move out.
+        pair = ('xiaotui_Link', 'right_hand')
+        if (lift is None and assist_speed > 0. and pending <= self.shin_pairs.keys()
+                and pair in actual and pair in ref and delta['right_joint2'] < 0.
+                and trial['right_joint2'] == hold['right_joint2'] and delta['right_joint1'] == 0.
+                and all(abs(hold[n]-feedback[n]) < cfg['max_exit_joint_travel_rad'] for n in self.right_lift)):
+            step = min(-delta['right_joint2'] * scale,
+                       min(dt, self.profile.control_period) * min(cfg['max_joint_speed_rad_s'], assist_speed))
+            assisted = trial.copy()
+            assisted.update({n: hold[n] + ratio * step for n, ratio in self.right_lift.items()})
+            # J1 changes the set of moving geometry. Recompute the constraints
+            # and require the whole coupled step, never an isolated J1 motion.
+            limits = self._normal_limits(measured,hold,dt,actual,anchor,ref,assisted)
+            checked, _ = self._limit_step(hold,assisted,limits)
+            if checked == assisted and permits(assisted):
+                return assisted, step / -delta['right_joint2'], reason
+        if trial == hold:
+            deadline.check(time.monotonic())
+            return hold, 0., reason
         if permits(trial):
             return trial, factor * (scale if length else 1.), reason
         if free and length:
@@ -965,7 +983,7 @@ class TeleopCollisionGuard:
         return hold,0.,reason
 
     def admit(self, feedback, reference, target, preview, deadline, *, exact=False, point_reference=None,
-              clear=None, retreat=None, lift=None):
+              clear=None, retreat=None, lift=None, assist_speed=math.inf):
         measured = self.geometry.vector(feedback)
         if clear is None:
             clear = set()
@@ -977,7 +995,7 @@ class TeleopCollisionGuard:
                 raise
             collision = exc
         if collision or (retreat is not None and self.live_pairs):
-            result = self._contact_path(feedback,reference,target,preview,deadline,retreat,collision,lift)
+            result = self._contact_path(feedback,reference,target,preview,deadline,retreat,collision,lift,assist_speed)
             if result is not None:
                 return result
         if self.live_pairs is not None:
@@ -1615,7 +1633,7 @@ class Dexbot2BimanualTeleop:
             side = self.guard.shin_pairs[pair]
             # Right J2 alone closes some hand/shin contact normals in the
             # hanging posture. A small J1 component clears them together.
-            axes = {'left_joint2': 1.} if side == 'left' else {'right_joint2': -1., 'right_joint1': .4}
+            axes = {'left_joint2': 1.} if side == 'left' else self.guard.right_lift
             planned = {}
             for n, ratio in axes.items():
                 lo, hi = self.arm_limits[n]
@@ -1733,6 +1751,8 @@ class Dexbot2BimanualTeleop:
                 candidate, scale, reason = self._admit(
                     stamp, feedback, reference, target, preview,
                     deadline, point_reference=point, clear=clear, exact=first_hold, lift=lift,
+                    assist_speed=(feedback.arm_profile[0] if 'right_joint2' in allowed
+                                  and not self.body.homing and feedback.arm_profile else 0.),
                     retreat=(feedback.reference,allowed,stamp-execution.last_observed) if events is not None else None)
                 blocked = scale == 0. and bool(reason)
                 # Only a fully checked zero-step hold can stay in teleop.

@@ -300,6 +300,42 @@ class Collision(unittest.TestCase):
             self.assertEqual(self._frame(motion, 2, measured, rt), rt)
             self.assertIsNone(motion.takeover_lift)
 
+    def test_manual_right_shin_retreat(self):
+        guard = self._takeover().guard
+        def point(target):
+            return None, 0.
+        point.pinned = point
+        def move(measured, rt, j2, j1=0., speed=.5):
+            target = dict(rt, right_joint2=rt['right_joint2']+j2, right_joint1=rt['right_joint1']+j1)
+            return guard.admit(Dexbot2Device._with_passive_joints(measured), rt, target,
+                               point, StreamProgress(self.cfg), assist_speed=speed,
+                               retreat=(rt, self.profile.groups['right_arm'], .02))[0]
+        for stamp, sides, angles, csp in self.TAKEOVERS:
+            if 'right' not in sides:
+                continue
+            for step in (.001, .005):
+                with self.subTest(stamp=stamp, step=step):
+                    guard.reset_escape()
+                    measured = dict(zip(guard.names, angles, strict=True))
+                    rt = {**measured, **csp}
+                    self.assertEqual(move(measured, rt, step), rt)
+                    self.assertEqual(move(measured, rt, -step, speed=0.), rt)
+                    self.assertEqual(move(measured, rt, -step, j1=-.0002), rt)
+                    for i in range(120):
+                        goal = move(measured, rt, -step)
+                        self.assertLess(goal['right_joint2'], rt['right_joint2'])
+                        self.assertGreaterEqual(goal['right_joint2'], rt['right_joint2']-step-1.e-12)
+                        self.assertEqual({n for n in rt if rt[n] != goal[n]} - guard.right_lift.keys(), set())
+                        if i == 0:
+                            self.assertAlmostEqual(goal['right_joint1']-rt['right_joint1'], .0004)
+                            self.assertEqual(move(goal, goal, 0.), goal)
+                        measured = rt = goal
+                        contacts = self.g.contacts(self.g.vector(Dexbot2Device._with_passive_joints(goal)), True)
+                        if ('xiaotui_Link', 'right_hand') not in contacts:
+                            break
+                    else:
+                        self.fail('Right hand did not clear the shin')
+
     def test_hand_shin_entry_and_exit(self):
         for offset, angles in [(12,self.RIGHT),(5,self.LEFT)]:
             q = np.zeros(19)
