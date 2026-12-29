@@ -417,6 +417,7 @@ class Dexbot2RealSession:
             self.grippers.reset()
         self.identity, self.requested_release, self.last_target = sample.identity, False, None
         self.release_confirmed = False
+        self.stop_rt_ns = 0
         self.hand_action = self.hand_mark = 0
         self.hand_outcome = self.hand_valid_until = None
         self._enter('waiting_local_arm', mono, timeout=60.)  # SDK local-arm wait.
@@ -427,8 +428,15 @@ class Dexbot2RealSession:
         self.requested_release |= release
         if self.phase in ('idle', 'fault', 'releasing', 'stopping') or (self.phase == 'holding' and not release):
             return
-        if self.phase == 'active':
+        if self.phase == 'enabling_csp' and release:
+            # Finish the drive handshake before checking the hold for release.
+            return
+        if self.phase in ('active', 'holding'):
             self._check_csp(self._bound_sample(sample))
+            if self.phase == 'holding' and self.stop_rt_ns and self.stop_rt_ns == sample.rt_ns:
+                # The executor finished stopping and requested release on this same sample.
+                self._release(sample, mono)
+                return
             self.hold = {name: sample.reference[name] for name in self.last_target}
             self._enter('stopping', mono, mark=self._write(self.hold, self.CSP))
         else:
@@ -487,17 +495,28 @@ class Dexbot2RealSession:
         return stamp
 
     def _rest(self, sample, target=None):
-        if self.history and sample.rt_ns == self.history[-1]:
-            return False
         names = self.names if target is None else target
-        if (not all(abs(sample.velocities.get(n, math.inf)) <= self.tolerances['joint_velocity'] for n in names)
-                or (target is not None and not all(
+        speed = self.tolerances['joint_velocity']
+        # Capture tolerates small wrist oscillations. A stop also requires
+        # low measured speed and the acknowledged CSP hold reference.
+        positions = tuple(sample.positions.get(n, math.nan) for n in names)
+        velocities = tuple(sample.velocities.get(n, math.nan) for n in names)
+        if (not all(map(math.isfinite, positions + velocities)) or
+                (target is not None and (any(abs(v) > speed for v in velocities) or not all(
                     abs(sample.reference.get(n, math.nan) - q) <= self.tolerances['joint_position']
-                    for n, q in target.items()))):
+                    for n, q in target.items())))):
             self.history.clear()
             return False
-        self.history.append(sample.rt_ns)
-        return len(self.history) >= 3 and sample.rt_ns - self.history[0] >= self.REST_NS
+        if self.history and sample.rt_ns <= self.history[-1][0]:
+            return False
+        self.history.append((sample.rt_ns, positions))
+        if len(self.history) < 3 or sample.rt_ns - self.history[0][0] < self.REST_NS:
+            return False
+        span = speed * self.REST_NS * 1e-9
+        if any(max(q) - min(q) > span for q in zip(*(p for _, p in self.history))):
+            self.history.clear()
+            return False
+        return True
 
     def _check_csp(self, sample):
         status = sample.status
@@ -621,14 +640,14 @@ class Dexbot2RealSession:
         if phase == 'enabling_csp':
             if status.state != self.ACTIVE:
                 raise ValueError('DEXBOT2_RT_CSP_ENABLE_LOST')
-            if (status.arm_mode == self.CSP and sample.csp_mask == self.ALL_CSP and
+            if (status.write_enable and status.arm_mode == self.CSP and sample.csp_mask == self.ALL_CSP and
                     sample.drive_csp_kp and all(sample.drive_csp_kp) and sample.acknowledges(self.mark)):
                 if sample.drive_csp_kp != self.drive_gains:
                     raise ValueError('DEXBOT2_RT_CSP_GAIN_MISMATCH')
-                if self._rest(sample, self.hold):
-                    self.phase = 'holding'
-            else:
-                self.history.clear()
+                if self.requested_release:
+                    self._enter('stopping', mono, mark=self._write(self.hold, self.CSP))
+                    return
+                self.phase = 'holding'
             self._write(self.hold, self.CSP)
             return
 
@@ -641,5 +660,6 @@ class Dexbot2RealSession:
                 self._release(sample, mono)
                 return
             self.device.context.update({n: self.hold[n] for n in self.device.waist_names & self.hold.keys()})
+            self.stop_rt_ns = sample.rt_ns
             self.phase = 'holding'
         self._write(self.hold, self.CSP)

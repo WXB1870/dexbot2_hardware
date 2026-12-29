@@ -186,7 +186,7 @@ class Velocity(unittest.TestCase):
         profile = NS(control_period=.02, groups={'left_arm':['a'], 'right_arm':[]},
                      feedback_tolerances={'joint_velocity':.02,'joint_position':.01})
         session = Dexbot2RealSession(profile, NS(), (), None, None)
-        sample = NS(rt_ns=0, reference={'a':0.}, velocities={})
+        sample = NS(rt_ns=0, positions={'a':0.}, reference={'a':0.}, velocities={})
         for velocity in ({}, {'a':math.nan}, {'a':math.radians(33.11)}):
             sample.velocities = velocity
             self.assertFalse(session._rest(sample))
@@ -197,6 +197,47 @@ class Velocity(unittest.TestCase):
         for i in range(3):
             sample.rt_ns += 100_000_000
             self.assertEqual(session._rest(sample, {'a':0.}), i == 2)
+
+    def test_capture_allows_wrist_ripple_but_stop_requires_speed_and_no_drift(self):
+        profile = NS(groups={'left_arm':['a'], 'right_arm':[]},
+                     feedback_tolerances={'joint_velocity':.005, 'joint_position':.01})
+        for target, positions, speed, expected in (
+                (None, (0., .0008, 0.), .05, True),
+                (None, (0., .002, 0.), 0., False),
+                ({'a':0.}, (0., .0008, 0.), .05, False),
+                ({'a':0.}, (0., .0005, .00108), 0., False)):
+            s = Dexbot2RealSession(profile, NS(), (), None, None)
+            for i, pos in enumerate(positions):
+                f = NS(rt_ns=i*100_000_000, positions={'a':pos}, reference={'a':0.}, velocities={'a':speed})
+                self.assertEqual(s._rest(f, target), i == 2 and expected)
+                self.assertFalse(s._rest(f, target))
+
+    def test_csp_ack_once_and_release_from_hold_waits_for_rest(self):
+        profile = NS(groups={'left_arm':['a'], 'right_arm':[]}, stop_timeout=5.,
+                     feedback_tolerances={'joint_velocity':.005, 'joint_position':.01})
+        s = Dexbot2RealSession(profile, NS(arm_names={'a'}, waist_names=set(), context={}), (300,), None, Mock())
+        s.hold = s.last_target = {'a':0.}
+        s._write = Mock(return_value=2)
+        s._enter('enabling_csp', 0., mark=1)
+        f = NS(rt_ns=1, identity=s.identity, positions=s.hold, reference=s.hold, velocities={'a':.05},
+               status=NS(state=s.ACTIVE, arm_mode=s.CSP, write_enable=True), csp_mask=s.ALL_CSP,
+               drive_csp_kp=(300,), acknowledges=lambda stamp: f.accepted >= stamp, accepted=0)
+        s.step(f, .01)
+        self.assertEqual(s.phase, 'enabling_csp')
+        f.accepted = 1
+        s.step(f, .02)
+        self.assertEqual(s.phase, 'holding')
+        s.request_stop(f, .03, release=True)
+        f.accepted = 2
+        s.step(f, .04)
+        s.drop.assert_not_called()
+        f.velocities['a'] = 0.
+        for i in range(3):
+            f.rt_ns += 100_000_000
+            s.step(f, .1*(i+1))
+            self.assertEqual(s.phase, 'releasing' if i == 2 else 'stopping')
+        s.drop.assert_called_once()
+        self.assertFalse(s.release_confirmed)
 
     def test_preflight_requires_velocity_only_for_controlled_groups(self):
         node = NS(teleop=NS(config={'feedback_max_age':.2}, body=True), frames={},
