@@ -35,7 +35,11 @@ class IndependentArmsSession:
             raise ValueError('VR_PAIR_INVALID')
         if left.source_id != right.source_id or left.seq != right.seq:
             raise ValueError('VR_PAIR_MISMATCH')
-        if abs(left.stamp-right.stamp) > self.pair_max_skew_s:
+        # Each ROS timestamp was rounded to float seconds independently.
+        # Together their rounding errors can span one timestamp ULP.
+        skew = abs(left.stamp-right.stamp)
+        rounding = max(math.ulp(left.stamp), math.ulp(right.stamp))
+        if not math.isfinite(skew) or skew > self.pair_max_skew_s + rounding:
             raise ValueError('VR_PAIR_SKEW')
         if min(left.stamp,right.stamp) <= self.selected_at:
             raise ValueError('VR_PAIR_INVALID')

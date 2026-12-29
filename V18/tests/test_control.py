@@ -40,13 +40,15 @@ class TeleopInput(unittest.TestCase):
             return NS(stamp=origin+offset, source_id='vr', side=side, seq=seq,
                       valid=True, pose=(1.,0.,0.,0., 0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.),
                       grip=0., trigger=0., clutch_seq=0, init=False, stop=False)
-        self.assertTrue(events._observe_pair(frame('left',1,0.), frame('right',1,.05),
-                                             origin+.05, 1., session.ingest))
+        # These exact 50 ms endpoints round apart at field epoch magnitude.
+        left, right = frame('left',1,.001), frame('right',1,.051)
+        self.assertGreater(right.stamp-left.stamp, .05)
+        self.assertTrue(events._observe_pair(left, right, origin+.051, 1., session.ingest))
         self.assertAlmostEqual(events.input_until, 1.45, places=6)
         until = events.input_until
         with self.assertRaisesRegex(ValueError, 'VR_PAIR_SKEW'):
-            events._observe_pair(frame('left',2,.1), frame('right',2,.151),
-                                 origin+.151, 1.1, session.ingest)
+            events._observe_pair(frame('left',2,.1), frame('right',2,.150001),
+                                 origin+.150001, 1.1, session.ingest)
         self.assertEqual((events.input_until, session.seq), (until, 1))
 
     def test_planner_hold_needs_checked_path_and_live_feedback(self):
