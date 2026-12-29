@@ -54,8 +54,8 @@ class Collision(unittest.TestCase):
     def test_pair_coverage(self):
         g = self.g
         self.assertEqual(len(g.pairs),854)
-        self.assertEqual(len(g._members),163)
-        self.assertEqual(sorted(i for ids in g._members for i in ids), list(range(len(g.pairs))))
+        self.assertEqual(len(g._group_reach),163)
+        self.assertEqual(g._group.size, len(g.pairs))
         self.assertTrue(np.all(g._group_reach[g._group] >= g._relative_reach))
         self.assertEqual(np.count_nonzero(g._relative_reach[:,g.joints['qugan_joint']]),124)
         rng = np.random.default_rng(547)
@@ -82,6 +82,18 @@ class Collision(unittest.TestCase):
             self.agree(q)
             self.assertGreater(boxes.call_count, prior)
             self.assertNotIn(('xiaotui_Link','right_hand'), g.contacts(q,False))
+
+    def test_only_expired_component_is_refreshed(self):
+        g = self.g
+        q = np.zeros(19)
+        g._window = None
+        g._candidates(q)
+        i = self.guard.contact_indices['left_link3','left_link6'][0]
+        self.assertGreater(np.count_nonzero(g._group == g._group[i]), 1)
+        g._window[1][i] = 0.
+        with patch.object(g.pin, 'computeDistance', wraps=g.pin.computeDistance) as distance:
+            g._candidates(q)
+            distance.assert_called_once_with(g.outer, g.outer_data, i)
 
     def test_qp_priority_and_unlisted_contact(self):
         solver = TeleopSolver(self.urdf, self.cfg, self.profile)

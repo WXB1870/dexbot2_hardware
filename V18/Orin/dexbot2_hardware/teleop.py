@@ -163,7 +163,6 @@ class TeleopGeometry:
             self._group = inverse.ravel()
             self._group_reach = np.zeros(axes.shape)
             np.maximum.at(self._group_reach, self._group, self._relative_reach)
-            self._members = [np.flatnonzero(self._group == i).tolist() for i in range(len(axes))]
             self._dependencies = [np.flatnonzero(row) for row in axes]
 
     def _prepare_shin_test(self, i, objects, a, b):
@@ -226,27 +225,26 @@ class TeleopGeometry:
         # Subtract a bound on relative travel at every new pose, including
         # reversals and jumps between different branches of a proposed path.
         # Unresolved pairs remain in the exact detector at EVERY sample.
-        if self._window is not None:
+        placed = self._window is None
+        if not placed:
             last, remaining, exact = self._window
-            remaining = remaining - self._group_reach @ np.abs(q-last)
-            expired = np.flatnonzero(~(remaining > 0.))
-            if not expired.size:
+            # Share motion, not clearance. A near sphere on a link must not
+            # force distance queries for all its other component pairs.
+            travel = self._group_reach @ np.abs(q-last)
+            remaining = remaining - travel[self._group]
+            ids = np.flatnonzero(~(remaining > 0.))
+            if not ids.size:
                 self._window = q.copy(), remaining, exact
                 return exact, False
-        # A large jump is cheaper to re-index with boxes than to query all
-        # expired convex hulls. This cutoff affects cost only.
-        placed = self._window is None or expired.size > 8
+            # Rebuilding boxes is cheaper for large jumps. Cost cutoff only.
+            placed = ids.size > 32
         if placed:
             self.pin.updateGeometryPlacements(self.model, self.data, self.geometry, self.geometry_data, q)
-            gaps = self._box_gaps()
-            separated = gaps > 0.
-            remaining = np.full(len(self._members), np.inf)
-            np.minimum.at(remaining, self._group, np.where(separated, gaps, np.inf))
-            ids = np.flatnonzero(~separated).tolist()
+            remaining = self._box_gaps()
+            ids = np.flatnonzero(~(remaining > 0.)).tolist()
             active = set()
         else:
-            ids = [i for group in expired for i in self._members[group]]
-            remaining[expired] = np.inf
+            ids = ids.tolist()
             active = set(exact).difference(ids)
         if ids:
             if placed:
@@ -259,8 +257,7 @@ class TeleopGeometry:
                 if not math.isfinite(gap) or gap <= 0.:
                     active.add(i)
                     gap = .01  # Refresh classification after 1 cm, never skip the exact test.
-                group = self._group[i]
-                remaining[group] = min(remaining[group], gap)
+                remaining[i] = gap
         exact = tuple(sorted(active))
         self._window = q.copy(), remaining, exact
         return exact, placed
