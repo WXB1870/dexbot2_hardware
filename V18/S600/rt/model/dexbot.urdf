@@ -1,0 +1,903 @@
+<?xml version="1.0" encoding="utf-8"?>
+<robot name="dexbot">
+  <link name="pelvis_link">
+    <inertial>
+      <origin xyz="-0.00048020 0.00000119 -0.00088639" rpy="0 0 0" />
+      <mass value="7.79141292" />
+      <inertia ixx="0.06443106" ixy="0.00000009" ixz="0.00036097" iyy="0.03968672" iyz="-0.00000014" izz="0.03823788" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/pelvis_link.STL" />
+      </geometry>
+      <material name="grey">
+        <color rgba="0.75 0.75 0.75 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_pelvis_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+
+  <link name="leg_r_link_1">
+    <inertial>
+      <origin xyz="0.00283776 0.00368990 0.00228995" rpy="0 0 0" />
+      <mass value="2.57311533" />
+      <inertia ixx="0.00516642" ixy="0.00002693" ixz="0.00001669" iyy="0.00406695" iyz="-0.00005838" izz="0.00408671" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_r_link_1.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_r_link_1.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_r_joint_1" type="revolute">
+    <origin xyz="0 -0.16974 -0.098" rpy="0 0 0" />
+    <parent link="pelvis_link" />
+    <child link="leg_r_link_1" />
+    <axis xyz="0 0.86603 0.5" />
+    <limit lower="-2.878" upper="2.878" effort="360" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="leg_r_link_2">
+    <inertial>
+      <origin xyz="0.01067128 0.00000000 -0.11139215" rpy="0 0 0" />
+      <mass value="1.78371011" />
+      <inertia ixx="0.00417979" ixy="-0.00000001" ixz="-0.00096742" iyy="0.00436371" iyz="-0.00000002" izz="0.00285224" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_r_link_2.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_r_link_2.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_r_joint_2" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="leg_r_link_1" />
+    <child link="leg_r_link_2" />
+    <axis xyz="1 0 0" />
+    <limit lower="-3.663" upper="0.523" effort="360" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="leg_r_link_3">
+    <inertial>
+      <origin xyz="-0.00037598 -0.00277616 -0.32701836" rpy="0 0 0" />
+      <mass value="2.63028127" />
+      <inertia ixx="0.00809173" ixy="0.00000270" ixz="0.00015291" iyy="0.00879026" iyz="-0.00009481" izz="0.00367963" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_r_link_3.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_r_link_3.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_r_joint_3" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="leg_r_link_2" />
+    <child link="leg_r_link_3" />
+    <axis xyz="0 0 1" />
+    <limit lower="-2.791" upper="2.791" effort="120" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="leg_r_link_4">
+    <inertial>
+      <origin xyz="0.00355986 -0.00442064 -0.18567183" rpy="0 0 0" />
+      <mass value="3.58482535" />
+      <inertia ixx="0.02288192" ixy="0.00004871" ixz="0.00106967" iyy="0.02311457" iyz="0.00153477" izz="0.00534064" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_r_link_4.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_r_link_4.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_r_joint_4" type="revolute">
+    <origin xyz="0 0 -0.34" rpy="0 0 0" />
+    <parent link="leg_r_link_3" />
+    <child link="leg_r_link_4" />
+    <axis xyz="0 1 0" />
+    <limit lower="-2.355" upper="2.355" effort="360" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="leg_r_link_5">
+    <inertial>
+      <origin xyz="-0.07872444 -0.00185287 0.00000492" rpy="0 0 0" />
+      <mass value="0.78163917" />
+      <inertia ixx="0.00050344" ixy="0.00011560" ixz="-0.00000003" iyy="0.00116180" iyz="-0.00000046" izz="0.00115351" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_r_link_5.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_r_link_5.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_r_joint_5" type="revolute">
+    <origin xyz="0 0 -0.34" rpy="0 0 0" />
+    <parent link="leg_r_link_4" />
+    <child link="leg_r_link_5" />
+    <axis xyz="0 1 0" />
+    <limit lower="-1.046" upper="0.436" effort="120" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="leg_r_link_6">
+    <inertial>
+      <origin xyz="0.04438184 -0.00027116 0.00000276" rpy="0 0 0" />
+      <mass value="1.39130546" />
+      <inertia ixx="0.00098786" ixy="-0.00001958" ixz="-0.00000010" iyy="0.00357969" iyz="-0.00000045" izz="0.00374795" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_r_link_6.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_r_link_6.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_r_joint_6" type="revolute">
+    <origin xyz="0 0 -0.015" rpy="0 0 0" />
+    <parent link="leg_r_link_5" />
+    <child link="leg_r_link_6" />
+    <axis xyz="1 0 0" />
+    <limit lower="-0.261" upper="0.261" effort="120" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="leg_l_link_1">
+    <inertial>
+      <origin xyz="0.00283791 -0.00368953 0.00229059" rpy="0 0 0" />
+      <mass value="2.57311533" />
+      <inertia ixx="0.00516642" ixy="-0.00002689" ixz="0.00001672" iyy="0.00406703" iyz="0.00005843" izz="0.00408662" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_l_link_1.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_l_link_1.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_l_joint_1" type="revolute">
+    <origin xyz="0 0.16974 -0.098" rpy="0 0 0" />
+    <parent link="pelvis_link" />
+    <child link="leg_l_link_1" />
+    <axis xyz="0 0.86603 -0.5" />
+    <limit lower="-2.878" upper="2.878" effort="360" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="leg_l_link_2">
+    <inertial>
+      <origin xyz="0.01067128 0.00000000 -0.11139215" rpy="0 0 0" />
+      <mass value="1.78371011" />
+      <inertia ixx="0.00417979" ixy="-0.00000001" ixz="-0.00096742" iyy="0.00436371" iyz="-0.00000002" izz="0.00285224" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_l_link_2.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_l_link_2.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_l_joint_2" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="leg_l_link_1" />
+    <child link="leg_l_link_2" />
+    <axis xyz="1 0 0" />
+    <limit lower="-0.523" upper="3.663" effort="360" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="leg_l_link_3">
+    <inertial>
+      <origin xyz="-0.00037598 0.00277616 -0.32701908" rpy="0 0 0" />
+      <mass value="2.63028127" />
+      <inertia ixx="0.00809178" ixy="-0.00000270" ixz="0.00015281" iyy="0.00879030" iyz="0.00009477" izz="0.00367963" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_l_link_3.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_l_link_3.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_l_joint_3" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="leg_l_link_2" />
+    <child link="leg_l_link_3" />
+    <axis xyz="0 0 1" />
+    <limit lower="-2.791" upper="2.791" effort="120" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="leg_l_link_4">
+    <inertial>
+      <origin xyz="0.00355985 0.00442064 -0.18567183" rpy="0 0 0" />
+      <mass value="3.58482535" />
+      <inertia ixx="0.02288192" ixy="-0.00004871" ixz="0.00106967" iyy="0.02311457" iyz="-0.00153477" izz="0.00534064" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_l_link_4.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_l_link_4.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_l_joint_4" type="revolute">
+    <origin xyz="0 0 -0.34" rpy="0 0 0" />
+    <parent link="leg_l_link_3" />
+    <child link="leg_l_link_4" />
+    <axis xyz="0 1 0" />
+    <limit lower="-2.355" upper="2.355" effort="360" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="leg_l_link_5">
+    <inertial>
+      <origin xyz="-0.07872444 0.00185287 -0.00000492" rpy="0 0 0" />
+      <mass value="0.78163917" />
+      <inertia ixx="0.00050344" ixy="-0.00011560" ixz="0.00000003" iyy="0.00116180" iyz="-0.00000046" izz="0.00115351" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_l_link_5.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_l_link_5.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_l_joint_5" type="revolute">
+    <origin xyz="0 0 -0.34" rpy="0 0 0" />
+    <parent link="leg_l_link_4" />
+    <child link="leg_l_link_5" />
+    <axis xyz="0 1 0" />
+    <limit lower="-1.046" upper="0.436" effort="120" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="leg_l_link_6">
+    <inertial>
+      <origin xyz="0.04438184 0.00027116 -0.00000276" rpy="0 0 0" />
+      <mass value="1.39130546" />
+      <inertia ixx="0.00098786" ixy="0.00001959" ixz="0.00000010" iyy="0.00357969" iyz="-0.00000045" izz="0.00374795" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/leg_l_link_6.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_leg_l_link_6.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="leg_l_joint_6" type="revolute">
+    <origin xyz="0 0 -0.015" rpy="0 0 0" />
+    <parent link="leg_l_link_5" />
+    <child link="leg_l_link_6" />
+    <axis xyz="1 0 0" />
+    <limit lower="-0.261" upper="0.261" effort="120" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="torso_link">
+    <inertial>
+      <origin xyz="-0.00215152 -0.00776948 0.35401085" rpy="0 0 0" />
+      <mass value="16.69694079" />
+      <inertia ixx="0.35774298" ixy="-0.00062027" ixz="0.00063465" iyy="0.31217581" iyz="-0.00651104" izz="0.16061399" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/torso_link.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_torso_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <!-- 躯干是两级串联俯仰：T1（下）与 T2（上），转轴均沿 +Y。实机约定负角向前、
+       正角向后；绕 +Y 的正向转动是前倾，因此 URDF 取 q = -mech，符号在
+       rt_robot_config.hpp 的 TIHU_PIN_Q_SIGN 里配置为 -1。
+       原先这里只有一个 axis="0 0 1"（绕竖直轴）的关节，与实机不符：绕竖直轴转动
+       不改变重力方向，手臂重力补偿因此完全不随弯腰变化。
+       两轴平行 => 手臂基座的姿态只取决于 T1+T2，与两轴在脊柱上的间距无关，所以
+       T2 的 origin 取 0，不臆造未知的节段几何。代价是弯腰时手臂基座的“位置”是
+       近似的（姿态精确），只影响可视化与笛卡尔空间功能，不影响重力补偿。 -->
+  <joint name="torso_joint" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="pelvis_link" />
+    <child link="torso_t1_link" />
+    <axis xyz="0 1 0" />
+    <limit lower="0.0" upper="1.221730" effort="360" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="torso_t1_link">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <mass value="1e-6" />
+      <inertia ixx="1e-9" ixy="0" ixz="0" iyy="1e-9" iyz="0" izz="1e-9" />
+    </inertial>
+  </link>
+
+  <joint name="torso_joint_2" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="torso_t1_link" />
+    <child link="torso_link" />
+    <axis xyz="0 1 0" />
+    <limit lower="-1.047198" upper="1.047198" effort="360" velocity="10" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_r_link_1">
+    <inertial>
+      <origin xyz="0.01210077 0.03879590 0.00000408" rpy="0 0 0" />
+      <mass value="0.20393504" />
+      <inertia ixx="0.00045830" ixy="0.00008360" ixz="0.00000002" iyy="0.00028678" iyz="-0.00000003" izz="0.00041174" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_r_link_1.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_r_link_1.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_r_joint_1" type="revolute">
+    <origin xyz="0 -0.24 0.464" rpy="0 0 0" />
+    <parent link="torso_link" />
+    <child link="arm_r_link_1" />
+    <axis xyz="0 1 0" />
+    <limit lower="-3.0" upper="1.5" effort="70" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_r_link_2">
+    <inertial>
+      <origin xyz="-0.00276138 0.00000000 -0.00637534" rpy="0 0 0" />
+      <mass value="1.00374304" />
+      <inertia ixx="0.00116462" ixy="0.00000000" ixz="0.00001309" iyy="0.00126794" iyz="-0.00000004" izz="0.00092462" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_r_link_2.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_r_link_2.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_r_joint_2" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="arm_r_link_1" />
+    <child link="arm_r_link_2" />
+    <axis xyz="1 0 0" />
+    <limit lower="-3.0" upper="0.2" effort="70" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_r_link_3">
+    <inertial>
+      <origin xyz="-0.00074013 -0.00258574 -0.17995919" rpy="0 0 0" />
+      <mass value="1.48145355" />
+      <inertia ixx="0.00789343" ixy="0.00000249" ixz="-0.00002508" iyy="0.00773852" iyz="-0.00025196" izz="0.00107677" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_r_link_3.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_r_link_3.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_r_joint_3" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="arm_r_link_2" />
+    <child link="arm_r_link_3" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.5" upper="1.5" effort="60" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_r_link_4">
+    <inertial>
+      <origin xyz="0.03017925 0.01070327 0.00000000" rpy="0 0 0" />
+      <mass value="0.15069185" />
+      <inertia ixx="0.00016652" ixy="0.00004659" ixz="0.00000000" iyy="0.00024171" iyz="0.00000000" izz="0.00021956" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_r_link_4.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_r_link_4.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_r_joint_4" type="revolute">
+    <origin xyz="0 0 -0.25" rpy="0 0 0" />
+    <parent link="arm_r_link_3" />
+    <child link="arm_r_link_4" />
+    <axis xyz="0 -1 0" />
+    <limit lower="-2.0" upper="0.7" effort="60" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_r_link_5">
+    <inertial>
+      <origin xyz="-0.07903273 0.00208717 0.00000492" rpy="0 0 0" />
+      <mass value="0.78130546" />
+      <inertia ixx="0.00050518" ixy="-0.00012604" ixz="-0.00000003" iyy="0.00112615" iyz="-0.00000045" izz="0.00112563" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_r_link_5.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_r_link_5.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_r_joint_5" type="revolute">
+    <origin xyz="0.18 0 0" rpy="0 0 0" />
+    <parent link="arm_r_link_4" />
+    <child link="arm_r_link_5" />
+    <axis xyz="-1 0 0" />
+    <limit lower="-1.5" upper="1.5" effort="60" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_r_link_6">
+    <inertial>
+      <origin xyz="0.04421700 -0.00248704 0.00000276" rpy="0 0 0" />
+      <mass value="1.39163917" />
+      <inertia ixx="0.00097691" ixy="-0.00015441" ixz="-0.00000010" iyy="0.00359908" iyz="-0.00000046" izz="0.00375037" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_r_link_6.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_r_link_6.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_r_joint_6" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="arm_r_link_5" />
+    <child link="arm_r_link_6" />
+    <axis xyz="0 -1 0" />
+    <limit lower="-1.5" upper="1.5" effort="60" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_r_link_7">
+    <inertial>
+      <origin xyz="0.12578231 0.00003822 0.00004970" rpy="0 0 0" />
+      <mass value="0.08207937" />
+      <inertia ixx="0.00008011" ixy="0.00000000" ixz="0.00000000" iyy="0.00004992" iyz="-0.00000045" izz="0.00004984" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_r_link_7.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_r_link_7.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_r_joint_7" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="arm_r_link_6" />
+    <child link="arm_r_link_7" />
+    <axis xyz="1 0 0" />
+    <limit lower="-1.5" upper="1.5" effort="60" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="hand_r_link">
+    <inertial>
+      <origin xyz="0.21656107 0.00486174 -0.00017514" rpy="0 0 0" />
+      <mass value="0.65000000" />
+      <inertia ixx="0.00080960" ixy="0.00000223" ixz="-0.00000165" iyy="0.00249550" iyz="-0.00016082" izz="0.00254162" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/hand_r_link.STL" />
+      </geometry>
+      <material name="dark_grey">
+        <color rgba="0.41 0.41 0.41 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_hand_r_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="hand_r_joint" type="fixed">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="arm_r_link_7" />
+    <child link="hand_r_link" />
+  </joint>
+
+  <link name="arm_l_link_1">
+    <inertial>
+      <origin xyz="0.01210077 -0.03879590 -0.00000408" rpy="0 0 0" />
+      <mass value="0.20393504" />
+      <inertia ixx="0.00045830" ixy="-0.00008360" ixz="-0.00000002" iyy="0.00028678" iyz="-0.00000003" izz="0.00041174" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_l_link_1.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_l_link_1.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_l_joint_1" type="revolute">
+    <origin xyz="0 0.24 0.464" rpy="0 0 0" />
+    <parent link="torso_link" />
+    <child link="arm_l_link_1" />
+    <axis xyz="0 -1 0" />
+    <limit lower="-1.5" upper="3.0" effort="70" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_l_link_2">
+    <inertial>
+      <origin xyz="-0.00276138 0.00000000 -0.00637534" rpy="0 0 0" />
+      <mass value="1.00374304" />
+      <inertia ixx="0.00116462" ixy="0.00000000" ixz="0.00001309" iyy="0.00126794" iyz="-0.00000004" izz="0.00092462" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_l_link_2.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_l_link_2.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_l_joint_2" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="arm_l_link_1" />
+    <child link="arm_l_link_2" />
+    <axis xyz="1 0 0" />
+    <limit lower="-0.2" upper="3.0" effort="70" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_l_link_3">
+    <inertial>
+      <origin xyz="-0.00073104 0.00256041 -0.17983086" rpy="0 0 0" />
+      <mass value="1.48114068" />
+      <inertia ixx="0.00788607" ixy="-0.00000243" ixz="-0.00002469" iyy="0.00773118" iyz="0.00024971" izz="0.00107680" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_l_link_3.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_l_link_3.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_l_joint_3" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="arm_l_link_2" />
+    <child link="arm_l_link_3" />
+    <axis xyz="0 0 1" />
+    <limit lower="-1.5" upper="1.5" effort="60" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_l_link_4">
+    <inertial>
+      <origin xyz="0.03017925 -0.01070327 0.00000000" rpy="0 0 0" />
+      <mass value="0.15069185" />
+      <inertia ixx="0.00016652" ixy="-0.00004659" ixz="0.00000000" iyy="0.00024171" iyz="0.00000000" izz="0.00021956" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_l_link_4.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_l_link_4.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_l_joint_4" type="revolute">
+    <origin xyz="0 0 -0.25" rpy="0 0 0" />
+    <parent link="arm_l_link_3" />
+    <child link="arm_l_link_4" />
+    <axis xyz="0 1 0" />
+    <limit lower="-0.7" upper="2.0" effort="60" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_l_link_5">
+    <inertial>
+      <origin xyz="-0.07903273 -0.00208717 -0.00000492" rpy="0 0 0" />
+      <mass value="0.78130546" />
+      <inertia ixx="0.00050518" ixy="0.00012604" ixz="0.00000003" iyy="0.00112615" iyz="-0.00000045" izz="0.00112563" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_l_link_5.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_l_link_5.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_l_joint_5" type="revolute">
+    <origin xyz="0.18 0 0" rpy="0 0 0" />
+    <parent link="arm_l_link_4" />
+    <child link="arm_l_link_5" />
+    <axis xyz="-1 0 0" />
+    <limit lower="-1.5" upper="1.5" effort="60" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_l_link_6">
+    <inertial>
+      <origin xyz="0.04421700 0.00248704 -0.00000276" rpy="0 0 0" />
+      <mass value="1.39163917" />
+      <inertia ixx="0.00097691" ixy="0.00015441" ixz="0.00000010" iyy="0.00359908" iyz="-0.00000046" izz="0.00375037" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_l_link_6.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_l_link_6.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_l_joint_6" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="arm_l_link_5" />
+    <child link="arm_l_link_6" />
+    <axis xyz="0 1 0" />
+    <limit lower="-1.5" upper="1.5" effort="60" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="arm_l_link_7">
+    <inertial>
+      <origin xyz="0.12578231 0.00004513 0.00004970" rpy="0 0 0" />
+      <mass value="0.08207937" />
+      <inertia ixx="0.00008011" ixy="0.00000000" ixz="0.00000000" iyy="0.00004992" iyz="-0.00000045" izz="0.00004984" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/arm_l_link_7.STL" />
+      </geometry>
+      <material name="grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_arm_l_link_7.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="arm_l_joint_7" type="revolute">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="arm_l_link_6" />
+    <child link="arm_l_link_7" />
+    <axis xyz="1 0 0" />
+    <limit lower="-1.5" upper="1.5" effort="60" velocity="6.28" />
+    <dynamics damping="0.1" friction="0.1" />
+  </joint>
+
+  <link name="hand_l_link">
+    <inertial>
+      <origin xyz="0.20867023 -0.00671354 0.00457040" rpy="0 0 0" />
+      <mass value="0.65000000" />
+      <inertia ixx="0.00097512" ixy="-0.00000912" ixz="0.00002835" iyy="0.00205598" iyz="0.00023859" izz="0.00215242" />
+    </inertial>
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/hand_l_link.STL" />
+      </geometry>
+      <material name="dark_grey" />
+    </visual>
+    <collision>
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="file:///home/mobilebot/Documents/dexbot/meshes/convex_hand_l_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint name="hand_l_joint" type="fixed">
+    <origin xyz="0 0 0" rpy="0 0 0" />
+    <parent link="arm_l_link_7" />
+    <child link="hand_l_link" />
+  </joint>
+  <link name="camera_link">
+  <visual>
+    <geometry>
+      <box size="0.02 0.02 0.02"/>
+    </geometry>
+  </visual>
+</link>
+
+<joint name="camera_joint" type="fixed">
+  <parent link="torso_link"/>
+  <child link="camera_link"/>
+  <origin xyz="0.1 0 0.2" rpy="0 0 0"/>
+</joint>
+  
+  
+  
+</robot>

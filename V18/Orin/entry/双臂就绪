@@ -1,0 +1,235 @@
+#!/usr/bin/env bash
+set -eo pipefail
+release=$(dirname "$(readlink -f "$0")")
+export V18_HAND_MODE_FILE="$release/hand.conf"
+export V18_RIGHT_HAND="$release/right_hand.json"
+if (( $# == 0 )); then
+    exec /usr/bin/python3 -u "$release/console18.py" "$release/双臂就绪"
+fi
+case "${1:-启动}" in
+    启动)
+        if pgrep -x dexbot2_real >/dev/null; then
+            echo '已有实机遥控程序在运行，请先确认已释放并退出旧启动终端。'
+            exit 1
+        fi
+        exec bash "$release/start_teleop.sh" --control ;;
+    等待就绪|接管|结束|窗口释放|等待释放) action="$1" ;;
+    *) echo '用法：~/tele18 [启动|接管|结束]'; exit 2 ;;
+esac
+if ! ps -C dexbot2_real -o args= | grep -F "$release/install/dexbot2_hardware/lib/dexbot2_hardware/dexbot2_real " >/dev/null; then
+    echo '未检测到预加载版实机进程，请检查启动终端。'
+    exit 1
+fi
+source "$release/teleop_env.bash"
+source "$HOME/robot_wired_only_20261017/wired_env.sh" orin
+exec /usr/bin/python3 - "$action" <<'PY'
+import json
+import sys
+import time
+import rclpy
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import String
+from std_srvs.srv import Trigger, SetBool
+
+rclpy.init(args=[])
+node = rclpy.create_node('dual_arm_operator_quick_start')
+state = {}
+
+def preflight_message(code):
+    return {
+        'waiting for feedback': '等待 S600 反馈',
+        'waiting for qualified ABI 5 feedback': '未收到可用的 ABI5 关节反馈，请核对 S600 桥',
+        'feedback timestamp ahead': '反馈时间超前，请核对两端时钟',
+        'feedback stale': 'S600 反馈已过期，请检查有线连接与反馈发布',
+        'waiting for valid left controller': '左手柄未就绪，请检查追踪和按键',
+        'waiting for valid right controller': '右手柄未就绪，请检查追踪和按键',
+        'left controller timestamp out of range': '左手柄时间异常，请检查 PICO 连接',
+        'right controller timestamp out of range': '右手柄时间异常，请检查 PICO 连接',
+        'VR stop latched': '已收到停止指令。确认现场安全后，松开 B 并重新连接 PICO 页面，再等待接管提示。',
+        'release controls': '请松开两侧握把、扳机和按键，双摇杆回中',
+        'warming IK worker': '运动求解器预热中',
+        'ready': '双手输入、关节反馈和运动求解器已就绪',
+    }.get(code, str(code))
+
+def update_state(msg):
+    previous = state.get('teleop_preflight')
+    state.clear()
+    state.update(json.loads(msg.data))
+    current = state.get('teleop_preflight')
+    if preflight_only and current and current != previous and current not in ('ready','warming IK worker'):
+        print('【等待】'+preflight_message(current), flush=True)
+
+sub = node.create_subscription(String, '/dexbot2_real/state', update_state,
+                               QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
+class TakeoverRejected(RuntimeError):
+    pass
+
+def call(name):
+    client = node.create_client(Trigger, '/dexbot2_real/' + name)
+    if not client.wait_for_service(timeout_sec=8):
+        raise RuntimeError('找不到服务 ' + name)
+    future = client.call_async(Trigger.Request())
+    rclpy.spin_until_future_complete(node, future, timeout_sec=8)
+    if not future.done():
+        raise RuntimeError(name + ' 未收到回执，请查看控制终端状态')
+    result = future.result()
+    if not result.success:
+        reasons = {
+            'FEEDBACK_STALE': '关节反馈已过期或中断，请检查 S600 反馈',
+            'FEEDBACK_CLOCK_AHEAD': '反馈时间超前，请检查两端校时',
+            'FEEDBACK_NOT_STATIONARY': '关节尚未静止，请等待停稳',
+            'FEEDBACK_VELOCITY_UNAVAILABLE': '缺少关节速度反馈，请检查 S600 状态',
+        }
+        if name == 'teleop' and result.message in reasons:
+            raise TakeoverRejected(reasons[result.message] + ' [' + result.message + ']')
+        raise RuntimeError(name + '：' + result.message)
+    return result.message
+
+def resume_bridge():
+    topic = '/robot/joint_position_command'
+    if node.get_publishers_info_by_topic(topic):
+        raise RuntimeError('指令话题已有发布者，请先结束其他控制程序')
+    client = node.create_client(SetBool, topic + '/stream_control')
+    try:
+        if not client.wait_for_service(timeout_sec=8):
+            raise RuntimeError('未找到控制桥恢复服务')
+        request = SetBool.Request()
+        request.data = True
+        future = client.call_async(request)
+        rclpy.spin_until_future_complete(node, future, timeout_sec=8)
+        if not future.done():
+            raise RuntimeError('控制桥恢复回执超时，接管准备已中止')
+        if future.exception() is not None:
+            raise RuntimeError('控制桥恢复通信失败') from future.exception()
+        result = future.result()
+        if result is None or not result.success:
+            raise RuntimeError('控制桥拒绝恢复：' + (result.message if result else '空回执'))
+        if node.get_publishers_info_by_topic(topic):
+            raise RuntimeError('恢复期间出现其他指令发布者，接管准备已中止')
+    finally:
+        node.destroy_client(client)
+
+def wait_state(condition, seconds):
+    deadline = time.monotonic() + seconds
+    while not condition(state):
+        if time.monotonic() >= deadline or state.get('phase') == 'fault':
+            raise RuntimeError('当前状态 ' + str(state.get('phase')) + ' ' + str(state.get('reason')))
+        rclpy.spin_once(node, timeout_sec=.1)
+
+def base_released(s):
+    base=s.get('chassis',{})
+    return (s.get('stop',{}).get('base') in (None,'confirmed')
+            and not base.get('armed') and base.get('phase') not in ('armed','arming','stopping','standby'))
+
+def check_base_release():
+    wait_state(base_released, 5)
+
+def released(s):
+    return (s.get('phase')=='idle' and s.get('rt_release_confirmed') is True
+            and s.get('rt_state')==1 and s.get('rt_error')==0
+            and s.get('write_enable') is False and s.get('lease_active') is False
+            and not s.get('collision_latched') and base_released(s))
+
+def watch_release():
+    # Observation only. No service requests, no command publisher.
+    wait_state(lambda s: 'phase' in s, 8)
+    previous=None
+    while rclpy.ok():
+        if node.count_publishers('/dexbot2_real/state') != 1:
+            raise RuntimeError('未检测到唯一的 Orin 状态发布者')
+        if released(state):
+            return
+        phase=state.get('phase')
+        if phase=='fault' or state.get('rt_error') or state.get('collision_latched'):
+            raise RuntimeError('控制保护未解除 '+str(state.get('reason')))
+        if phase=='idle' and previous!='idle' and not base_released(state):
+            print('【等待】底盘停车尚未确认，请检查底盘状态。',flush=True)
+        previous=phase
+        time.sleep(.1)  # This display-only listener needs only the latest state.
+        rclpy.spin_once(node,timeout_sec=.5)
+    raise RuntimeError('Orin 状态监测中断')
+
+preflight_only = False
+try:
+    if sys.argv[1] == '等待释放':
+        watch_release()
+        sys.exit(11)
+    elif sys.argv[1] == '等待就绪':
+        # Observation only. No command publisher, service request or queued consent.
+        preflight_only = True
+        wait_state(lambda s: 'phase' in s, 8)
+        while True:
+            if not rclpy.ok() or not node.count_publishers('/dexbot2_real/state'):
+                raise RuntimeError('Orin 状态发布已中断')
+            if state.get('phase') != 'idle' or state.get('write_enable') is True:
+                raise RuntimeError('系统非空闲或写入已开启，请核对现场状态 ' + str(state.get('reason')))
+            if state.get('rt_error'):
+                raise RuntimeError('S600 RT 故障 ' + str(state['rt_error']))
+            if state.get('teleop_preflight') == 'ready':
+                break
+            rclpy.spin_once(node, timeout_sec=1.)
+    elif sys.argv[1] in ('结束', '窗口释放'):
+        if sys.argv[1] == '窗口释放':
+            wait_state(lambda s: 'phase' in s, 8)
+            if state.get('phase') == 'idle' and state.get('rt_state') == 1 and state.get('write_enable') is False:
+                check_base_release()
+                sys.exit(0)
+        call('release')
+        wait_state(lambda s: s.get('rt_release_confirmed') and s.get('rt_state') == 1
+                   and s.get('write_enable') is False, 15)
+        check_base_release()
+    else:
+        wait_state(lambda s: 'phase' in s, 8)
+        if state.get('phase') != 'idle' or state.get('write_enable') is True:
+            raise RuntimeError('请确认系统空闲且写入关闭')
+        preflight_only = True
+        deadline = time.monotonic() + 8
+        stable_since = None
+        while True:
+            sinks = node.get_subscriptions_info_by_topic('/robot/joint_position_command')
+            if len(sinks) > 1:
+                raise RuntimeError('正式命令话题有多个订阅者，请检查 S600 桥。')
+            now = time.monotonic()
+            if sinks and sinks[0].node_name == 'soem_shm_bridge' and sinks[0].node_namespace == '/':
+                if stable_since is None:
+                    stable_since = now
+                if now - stable_since >= 1:
+                    break
+            else:
+                stable_since = None
+            if now >= deadline:
+                raise RuntimeError('8 秒内未持续发现唯一的 S600 正式控制桥。')
+            rclpy.spin_once(node, timeout_sec=.1)
+        if state.get('teleop_preflight') != 'ready':
+            raise RuntimeError('接管条件已改变，未接管。' + preflight_message(
+                state.get('teleop_preflight', '未收到就绪状态')))
+        if state.get('phase') != 'idle' or state.get('write_enable') is not False or state.get('rt_state') != 1 or state.get('rt_error') != 0:
+            raise RuntimeError('RT 未处于无错误的关闭写入状态')
+        if state.get('rt_release_confirmed') and not released(state):
+            raise RuntimeError('释放状态已改变，未重新接管')
+        preflight_only = False
+        resume_bridge()
+        result = call('prepare')
+        if result != 'WAITING_FOR_S600_LOCAL_ARM':
+            raise RuntimeError(result)
+        print('【接管】请在 S600 输入 shm arm 并回车。', flush=True)
+        wait_state(lambda s: s.get('phase') == 'holding', 65)
+        try:
+            call('teleop')
+        except TakeoverRejected as exc:
+            print('【接管未成功】' + str(exc) + '。正在释放。', flush=True)
+            call('release')
+            wait_state(released, 15)
+            sys.exit(11)  # same confirmed-release transition as watch_release
+
+        wait_state(lambda s: s.get('phase') == 'active', 15)
+except (RuntimeError, KeyboardInterrupt) as exc:
+    if preflight_only:
+        print(str(exc), file=sys.stderr)
+        sys.exit(10)
+    sys.exit('操作结束：' + str(exc) + '。查看 Orin 控制终端；需要释放时执行 ~/tele18 结束。')
+finally:
+    node.destroy_node()
+    rclpy.shutdown()
+PY

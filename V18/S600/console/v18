@@ -1,0 +1,217 @@
+#!/usr/bin/python3 -u
+"""Keep RT attached to its own terminal. Start its bridge only for this RT."""
+import fcntl
+import os
+from pathlib import Path
+import signal
+import struct
+import subprocess as sp
+import sys
+import time
+
+"""Keep the child tty alive while a closed V18 window drains its own session."""
+import errno
+import pty
+import select
+import termios
+import tty
+
+def window(role, run):
+    if not os.isatty(0):
+        return run()
+    closing = False
+    def close(*_):
+        nonlocal closing
+        closing = True
+    for sig in (signal.SIGHUP,signal.SIGTERM,signal.SIGINT):
+        signal.signal(sig,close)
+    original = termios.tcgetattr(0)
+    size = fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8))
+    child, master = pty.fork()
+    if not child:
+        for sig in (signal.SIGHUP,signal.SIGTERM,signal.SIGINT):
+            signal.signal(sig,signal.SIG_DFL)
+        termios.tcsetattr(0,termios.TCSANOW,original)
+        fcntl.ioctl(0,termios.TIOCSWINSZ,size)
+        return run()
+    def write(fd,data):
+        while data:
+            data=data[os.write(fd,data):]
+    sent = False
+    retry = None
+    rc = 1
+    try:
+        try: tty.setraw(0,termios.TCSANOW)
+        except termios.error: close()
+        while True:
+            pid,status=os.waitpid(child,os.WNOHANG)
+            if pid:
+                rc=os.waitstatus_to_exitcode(status)
+                break
+            if closing and not sent:
+                # Deliver the same interrupt as Ctrl+C on the inner terminal.
+                # Keep reading until RT/sudo has finished, even without a viewer.
+                sent=True
+                try:
+                    if role=='s600':
+                        retry=time.monotonic()+3.
+                        write(master,b'\x03')
+                    else: os.kill(child,signal.SIGTERM)
+                except (OSError,ProcessLookupError):pass
+            if retry is not None and time.monotonic()>=retry:
+                retry=None
+                try: os.kill(child,signal.SIGTERM)
+                except ProcessLookupError: pass
+            ready=select.select([master] if closing else [master,0],[],[],.1)[0]
+            for fd in ready:
+                try:
+                    data=os.read(fd,8192)
+                    if not data: close()
+                    elif not closing: write(master if fd==0 else 1,data)
+                except OSError as exc:
+                    if exc.errno not in (errno.EIO,errno.EBADF,errno.EPIPE):raise
+                    close()
+            if master in ready and closing: time.sleep(.005)
+    finally:
+        os.close(master)
+        try: termios.tcsetattr(0,termios.TCSANOW,original)
+        except termios.error: pass
+    return rc
+
+def record(role,message):
+    try:
+        with open(Path.home()/('.v18-exit-'+role+'.log'),'a') as f:
+            print(time.strftime('%F %T'),message,file=f)
+    except OSError: pass
+
+def stop_session(proc, first, grace):
+    """Only signal descendants in the private session created by Popen."""
+    if proc is None:
+        return True
+    sid=proc.pid
+    def remaining():
+        proc.poll()
+        found=[]
+        for p in Path('/proc').glob('[0-9]*/stat'):
+            try:
+                fields=p.read_text().rsplit(')',1)[1].split()
+                if fields[0]!='Z' and int(fields[3])==sid and p.stat().st_uid==os.getuid():
+                    found.append(int(p.parent.name))
+            except (FileNotFoundError,ProcessLookupError,PermissionError):
+                pass
+        return found
+    if proc.poll() is None and first:
+        proc.send_signal(first)
+    try:proc.wait(timeout=grace)
+    except sp.TimeoutExpired:pass
+    for sig,timeout in ((signal.SIGTERM,3.),(signal.SIGKILL,1.)):
+        live=remaining()
+        if not live:return True
+        for pid in live:
+            try:
+                if os.getsid(pid)==sid:os.kill(pid,sig)
+            except ProcessLookupError:pass
+        end=time.monotonic()+timeout
+        while time.monotonic()<end and remaining():
+            time.sleep(.1)
+    return not remaining()
+
+home = Path.home()
+rt, bridge = home/'rt18', home/'实机桥18'
+region = Path('/dev/shm/soem_robot48_v2')
+
+def owned_by(path, parent):
+    try:
+        with path.open('rb') as f:
+            data = f.read(40)
+            if len(data) != 40:
+                return False
+            magic, version, size, axes, session = struct.unpack('=5Q', data)
+            if (magic, version, size, axes) != (0x534f454d524f5332, 5, os.fstat(f.fileno()).st_size, 48) or not session:
+                return False
+            fmt = '@hhqqi4x'
+            lock = struct.pack(fmt, fcntl.F_RDLCK, 0, 0, 1, 0)
+            kind, _, _, _, pid = struct.unpack(fmt, fcntl.fcntl(f.fileno(), fcntl.F_GETLK, lock))
+            if kind != fcntl.F_WRLCK:
+                return False
+            while pid > 1:
+                if pid == parent:
+                    st=os.fstat(f.fileno())
+                    return (st.st_dev,st.st_ino,data)
+                pid = int(Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[1])
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        pass
+    return False
+
+def cleanup_region(identity):
+    if not identity:
+        return not region.exists()
+    try:
+        fd=os.open(region,os.O_RDWR|os.O_NOFOLLOW)
+        try:
+            fcntl.lockf(fd,fcntl.LOCK_EX|fcntl.LOCK_NB,2)
+            st=os.fstat(fd)
+            if (st.st_dev,st.st_ino,os.read(fd,40))!=identity or st.st_uid!=os.getuid() or st.st_nlink!=1:
+                return False
+            if not os.path.samestat(st,region.lstat()):return False
+            region.unlink()
+            return True
+        finally:os.close(fd)
+    except FileNotFoundError:return True
+    except OSError:return False
+
+def supervise():
+    if region.exists():
+        sys.exit('RT 共享内存已存在，请核对现有 RT 或上次退出状态。没有重复启动。')
+    print('V18 · S600   正在启动 RT，桥接将自动连接。请按提示输入 sudo 密码。')
+    print('请保留此窗口。右手故障，双手复位需现场确认。接管请等 Orin 提示再输入 shm arm。')
+    child = sp.Popen([rt])
+    signal.signal(signal.SIGINT, lambda *_: None)
+    def shutdown(*_):
+        if child.poll() is None:
+            try:child.terminate()
+            except PermissionError:pass
+    signal.signal(signal.SIGHUP,shutdown)
+    signal.signal(signal.SIGTERM,shutdown)
+    link = None
+    identity = None
+    announced = False
+    while child.poll() is None:
+        if not identity:
+            identity=owned_by(region,child.pid)
+            if identity and child.poll() is None:
+                print('已识别本次 RT，正在连接桥接。')
+                try:
+                    link = sp.Popen([bridge], stdin=sp.DEVNULL, start_new_session=True)
+                except OSError as exc: print('桥接启动失败，请勿接管。',exc)
+        elif link and link.poll() is not None and not announced:
+            announced=True
+            print('桥接已退出，请核对 RT 状态，勿继续接管。')
+        time.sleep(.1 if not identity else .3)
+    stopped=stop_session(link,signal.SIGINT,5)
+    clean=stopped and cleanup_region(identity)
+    msg=f'RT 已退出（{child.returncode}），桥接退出={stopped}，共享内存已清理={clean}'
+    record('s600',msg)
+    print(msg)
+    return child.returncode or int(not clean or announced)
+
+def main():
+    for file in (rt, bridge):
+        if not os.access(file, os.X_OK):
+            sys.exit(f'入口不可用 {file}')
+    if sys.argv[1:] == ['--check']:
+        for file in (rt, bridge):
+            sp.run(['bash','-n',file], check=True)
+            print(file.resolve())
+        return 0
+    if sys.argv[1:] or not sys.stdin.isatty():
+        sys.exit('请在现场双击 V18 遥控或在终端运行 ~/v18。')
+    with open(home/'.v18-console.lock','a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit('V18 已打开，请返回原窗口。')
+        return supervise()
+
+if __name__ == '__main__':
+    sys.exit(main() if sys.argv[1:] else window('s600',main))

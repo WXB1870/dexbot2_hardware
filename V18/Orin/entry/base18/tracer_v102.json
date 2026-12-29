@@ -1,0 +1,19 @@
+{
+  "firmware": "1.0.2",
+  "interface": "can2",
+  "bitrate": 500000,
+  "rx_timestamp_mode": "gs_usb_hardware",
+  "voltage_scale": 0.01,
+  "profile": "tracer_base.json",
+  "odom_topic": "/tracer_readonly/odom",
+  "odom_source": "/tracer_readonly_odom",
+  "odom_frame": "odom",
+  "base_frame": "base_link",
+  "length": 0.702,
+  "width": 0.585,
+  "send_period": 0.02,
+  "command_timeout": 0.30,
+  "feedback_timeout": 0.10,
+  "system_feedback_timeout": 0.45,
+  "arm_timeout": 0.40
+}

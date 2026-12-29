@@ -1,0 +1,133 @@
+{
+  "body_controls": true,
+  "simulation_only": false,
+  "urdf": "dexbot2_kinematic.urdf",
+  "resource_groups": [
+    "left_arm",
+    "right_arm"
+  ],
+  "input_frame": "dipan_link",
+  "left_frame": "left_palm_center",
+  "right_frame": "right_palm_center",
+  "input_max_age": 0.50,
+  "feedback_max_age": 0.2,
+  "collision_check_budget_s": 0.300,
+  "teleop_source_gap_s": 0.5,
+  "command_max_age": 0.7,
+  "engage_seconds": 0.5,
+  "position_scale": 1.0,
+  "direction_reference": "headset_on_engage",
+  "operator_yaw_rad": -1.5707963267948966,
+  "pose_filter": {
+    "enabled": true,
+    "position": {
+      "min_cutoff_hz": 4.0,
+      "beta": 8.0,
+      "derivative_cutoff_hz": 1.0
+    },
+    "rotation": {
+      "min_cutoff_hz": 4.0,
+      "beta": 2.0,
+      "derivative_cutoff_hz": 1.0
+    }
+  },
+  "limit_avoidance_margin": 0.15,
+  "limit_avoidance_weight": 0.05,
+  "posture_reference_margin_rad": 0.027453292519943294,
+  "damper_gain": 6.0,
+  "posture_gain": 2.3,
+  "posture_weight": 0.065,
+  "posture_nullspace_damping": 0.015,
+  "posture_reference": {
+    "left_joint1": 0.0,
+    "left_joint2": 0.3,
+    "left_joint3": 0.0,
+    "left_joint4": 0.0,
+    "left_joint5": 0.0,
+    "left_joint6": 0.0,
+    "left_joint7": 0.0,
+    "right_joint1": 0.0,
+    "right_joint2": -0.3,
+    "right_joint3": 0.0,
+    "right_joint4": 0.0,
+    "right_joint5": 0.0,
+    "right_joint6": 0.0,
+    "right_joint7": 0.0
+  },
+  "regularization": 0.0001,
+  "tool_gain": 10.0,
+  "position_task_weight": 12.0,
+  "max_linear_speed": 1.2,
+  "max_angular_speed": 2.4,
+  "collision_urdf": "dexbot2_collision.urdf",
+  "clearance_urdf": "dexbot2_clearance.urdf",
+  "clearance_pairs": [
+    [
+      "left_link5",
+      "qugan_Link"
+    ],
+    [
+      "left_link5",
+      "toubu_Link"
+    ],
+    [
+      "left_link7",
+      "qugan_Link"
+    ],
+    [
+      "left_link7",
+      "toubu_Link"
+    ],
+    [
+      "right_link5",
+      "qugan_Link"
+    ],
+    [
+      "right_link5",
+      "toubu_Link"
+    ],
+    [
+      "right_link7",
+      "qugan_Link"
+    ],
+    [
+      "right_link7",
+      "toubu_Link"
+    ],
+    [
+      "left_link5",
+      "right_link5"
+    ],
+    [
+      "left_link5",
+      "right_link7"
+    ],
+    [
+      "left_link7",
+      "right_link5"
+    ],
+    [
+      "left_link7",
+      "right_link7"
+    ]
+  ],
+  "clearance_activation_m": 0.05,
+  "clearance_target_m": 0.01,
+  "clearance_weight": 10.0,
+  "cad_clearance_pairs": [
+    ["left_link2", "qugan_Link"],
+    ["right_link2", "qugan_Link"],
+    ["left_hand", "right_hand"],
+    ["left_hand", "qugan_Link"],
+    ["right_hand", "qugan_Link"]
+  ],
+  "cad_clearance_target_m": 0.003,
+  "cad_clearance_weight": 60.0,
+  "collision_joint_step_rad": 0.01,
+  "collision_recovery": {
+    "max_penetration_m": 0.0005,
+    "max_exit_joint_travel_rad": 0.02,
+    "joint_sample_step_rad": 0.001,
+    "max_joint_speed_rad_s": 0.05
+  }
+}

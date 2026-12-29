@@ -1,0 +1,224 @@
+{
+  "name": "dexbot2_fixed_base",
+  "groups": {
+    "left_arm": [
+      "left_joint1",
+      "left_joint2",
+      "left_joint3",
+      "left_joint4",
+      "left_joint5",
+      "left_joint6",
+      "left_joint7"
+    ],
+    "right_arm": [
+      "right_joint1",
+      "right_joint2",
+      "right_joint3",
+      "right_joint4",
+      "right_joint5",
+      "right_joint6",
+      "right_joint7"
+    ],
+    "waist": [
+      "datui_joint",
+      "qugan_joint"
+    ],
+    "head": [
+      "bozi_joint",
+      "toubu_joint"
+    ],
+    "passive": [
+      "xiaotui_joint"
+    ]
+  },
+  "limits": {
+    "xiaotui_joint": [
+      -0.00872664625997165,
+      1.22173047639603
+    ],
+    "datui_joint": [
+      -1.2217304763960306,
+      0.017453292519943295
+    ],
+    "qugan_joint": [
+      -1.0471975511965976,
+      1.0471975511965976
+    ],
+    "bozi_joint": [
+      -0.5235987755982988,
+      0.5235987755982988
+    ],
+    "toubu_joint": [
+      -0.5235987755982988,
+      0.5235987755982988
+    ],
+    "left_joint1": [
+      -1.4831692721835834,
+      3.0196542304422263
+    ],
+    "left_joint2": [
+      -0.21002061198917485,
+      3.237066712353025
+    ],
+    "left_joint3": [
+      -1.3934082265907897,
+      1.4863032801543887
+    ],
+    "left_joint4": [
+      -0.748147463966074,
+      2.2166698827864395
+    ],
+    "left_joint5": [
+      -1.4426045350917145,
+      1.471591445660573
+    ],
+    "left_joint6": [
+      -1.45348035235138,
+      1.4543970123985852
+    ],
+    "left_joint7": [
+      -1.485511788678417,
+      1.4136743498540747
+    ],
+    "right_joint1": [
+      -3.0196542304422263,
+      1.4831692721835834
+    ],
+    "right_joint2": [
+      -3.237066712353025,
+      0.21002061198917485
+    ],
+    "right_joint3": [
+      -1.4863032801543887,
+      1.3934082265907897
+    ],
+    "right_joint4": [
+      -2.2166698827864395,
+      0.748147463966074
+    ],
+    "right_joint5": [
+      -1.471591445660573,
+      1.4426045350917145
+    ],
+    "right_joint6": [
+      -1.4543970123985852,
+      1.45348035235138
+    ],
+    "right_joint7": [
+      -1.4136743498540747,
+      1.485511788678417
+    ]
+  },
+  "max_speed": 0.5235987755982988,
+  "capabilities": [
+    "joint_position"
+  ],
+  "execution": {
+    "max_acceleration": 0.13962634015954636,
+    "max_jerk": 0.5585053606381855,
+    "control_period": 0.02,
+    "max_tick_gap": 0.25,
+    "stop_timeout": 5.0,
+    "feedback_tolerances": {
+      "joint_position": 0.01,
+      "joint_velocity": 0.005,
+      "base_linear_velocity": 0.01,
+      "base_angular_velocity": 0.01
+    },
+    "joint_dynamics": {
+      "left_joint1": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "left_joint2": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "left_joint3": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "left_joint4": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "left_joint5": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "left_joint6": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "left_joint7": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "right_joint1": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "right_joint2": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "right_joint3": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "right_joint4": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "right_joint5": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "right_joint6": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "right_joint7": {
+        "velocity": 0.5235987755982988,
+        "acceleration": 5.235987755982989,
+        "jerk": 4.1887902047863905
+      },
+      "toubu_joint": {
+        "velocity": 0.24434609527920614,
+        "acceleration": 1.117010721276371,
+        "jerk": 4.468042885105484
+      },
+      "qugan_joint": {
+        "velocity": 0.24434609527920614,
+        "acceleration": 1.117010721276371,
+        "jerk": 4.468042885105484
+      },
+      "xiaotui_joint": {
+        "velocity": 0.13962634015954636
+      },
+      "datui_joint": {
+        "velocity": 0.24434609527920614,
+        "acceleration": 1.117010721276371,
+        "jerk": 4.468042885105484
+      },
+      "bozi_joint": {
+        "velocity": 0.24434609527920614,
+        "acceleration": 1.117010721276371,
+        "jerk": 4.468042885105484
+      }
+    }
+  }
+}

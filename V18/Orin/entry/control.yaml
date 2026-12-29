@@ -1,0 +1,6 @@
+/dexbot2_real:
+  ros__parameters:
+    local_sources: [teleop]
+    command_enabled: true
+    # The 14 drive gains recorded during the 2026-12-06 ABI 5 wrist test.
+    arm_kp_raw: [300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300]

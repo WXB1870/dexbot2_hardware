@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -eo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+unset PYTHONPATH LD_LIBRARY_PATH AMENT_PREFIX_PATH COLCON_PREFIX_PATH CMAKE_PREFIX_PATH
+source "$HOME/fzx/20261021/bindu/artifacts/tracer-adapter/motion-a83b672f3429-r3/source/artifacts/orin-navigation/env.sh"
+source "$HOME/robot_wired_only_20261017/wired_env.sh" orin
+exec {base_lock}>"$HOME/.tracer18.lock"
+flock -n "$base_lock" || { echo '底盘已有控制进程'; exit 1; }
+if pgrep -f '[/]tracer_adapter( |$)' >/dev/null; then echo '导航控制权未释放'; exit 1; fi
+exec python3 -u base_io.py "$1"

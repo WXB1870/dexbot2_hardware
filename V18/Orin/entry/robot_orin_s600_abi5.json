@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "robot_id": "wheel_gen2",
+  "model": {
+    "urdf": "package://dexbot2_hardware/urdf/dexbot2_kinematic.urdf",
+    "display_urdf": "package://dexbot2_hardware/urdf/dexbot2_kinematic.urdf",
+    "base_frame": "dipan_link"
+  },
+  "profile": "/home/robot/dexbot2_ws/candidates/v18-contact-1229.tgCj5fBx/profile_s600_abi5_arm30.json",
+  "teleop": {
+    "single_arm": {
+      "left": "/home/robot/dexbot2_ws/releases/dexbot2-teleop-20261207.t8OIhL/install/dexbot2_hardware/share/dexbot2_hardware/config/teleop_dexbot2_left.json",
+      "right": "/home/robot/dexbot2_ws/releases/dexbot2-teleop-20261207.t8OIhL/install/dexbot2_hardware/share/dexbot2_hardware/config/teleop_dexbot2_right.json"
+    },
+    "tool": "/home/robot/dexbot2_ws/candidates/v18-contact-1229.tgCj5fBx/install/dexbot2_hardware/share/dexbot2_hardware/config/teleop_dexbot2_bimanual.json"
+  },
+  "position_mapping": "/home/robot/dexbot2_ws/releases/dexbot2-teleop-20261207.t8OIhL/install/dexbot2_hardware/share/dexbot2_hardware/config/position_mapping_dexbot2.json"
+}

@@ -1,0 +1,10 @@
+#!/bin/bash
+set -eu
+[[ -x "$HOME/tele18" ]] || { echo '找不到 Orin 的 ~/tele18'; exit 1; }
+if [[ ${1:-} == --check ]]; then
+  bash -n "$HOME/tele18"
+  echo "Orin V18 → $(readlink -f "$HOME/tele18")"
+  exit
+fi
+[[ $# == 0 ]] || exit 2
+exec "$HOME/tele18"

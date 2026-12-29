@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$HOME/v18-r7-1229.Do38K8U0/rt"
+sha256sum --check --quiet SHA256SUMS
+"/home/mobilebot/v18-r7-1229.Do38K8U0/check-hand" "/home/mobilebot/v18-r7-1229.Do38K8U0/hand"
+cd src/ros2_shm_control
+echo "rt18 配套 tele18，位置 P 将设为 T1=4000、T2～T4=5000，身体超前 10°，跟随误差达到 5°，可能触发保护。"
+exec sudo bash run_manual_hardware.sh enp170s0 /soem_robot48_v2 \
+    --arm-csp-sliced-test --hand-profiles "/home/mobilebot/v18-r7-1229.Do38K8U0/hand" \
+    --tihu-csp-pid T1=4000/500/500/100 \
+    --tihu-csp-pid T2=5000/500/600/400 \
+    --tihu-csp-pid T3=5000/500/600/400 \
+    --tihu-csp-pid T4=5000/500/600/400

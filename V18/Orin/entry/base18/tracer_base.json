@@ -1,0 +1,22 @@
+{
+  "name": "tracer_2_v102_base",
+  "groups": {},
+  "limits": {},
+  "max_speed": 0.30,
+  "capabilities": ["base_velocity"],
+  "execution": {
+    "control_period": 0.01,
+    "max_tick_gap": 0.08,
+    "stop_timeout": 3.0,
+    "base_limits": {
+      "linear_velocity": 0.30,
+      "angular_velocity": 0.20,
+      "linear_acceleration": 0.15,
+      "angular_acceleration": 0.20
+    },
+    "feedback_tolerances": {
+      "base_linear_velocity": 0.03,
+      "base_angular_velocity": 0.08726646259971647
+    }
+  }
+}

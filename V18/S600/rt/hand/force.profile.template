@@ -1,0 +1,41 @@
+DEXHAND_FORCE_V1 <plan_ms>
+finger <stop_force>
+left_thumb_tip <zero> <resume> <contact> <stop> <lead_cdeg>
+left_thumb_pitch <zero> <resume> <contact> <stop> <lead_cdeg>
+left_thumb_yaw <zero> <resume> <contact> <stop> <lead_cdeg>
+finger <stop_force>
+left_index_tip <zero> <resume> <contact> <stop> <lead_cdeg>
+left_index_pitch <zero> <resume> <contact> <stop> <lead_cdeg>
+left_index_yaw <zero> <resume> <contact> <stop> <lead_cdeg>
+finger <stop_force>
+left_middle_tip <zero> <resume> <contact> <stop> <lead_cdeg>
+left_middle_pitch <zero> <resume> <contact> <stop> <lead_cdeg>
+left_middle_yaw <zero> <resume> <contact> <stop> <lead_cdeg>
+finger <stop_force>
+left_ring_tip <zero> <resume> <contact> <stop> <lead_cdeg>
+left_ring_pitch <zero> <resume> <contact> <stop> <lead_cdeg>
+left_ring_yaw <zero> <resume> <contact> <stop> <lead_cdeg>
+finger <stop_force>
+left_little_tip <zero> <resume> <contact> <stop> <lead_cdeg>
+left_little_pitch <zero> <resume> <contact> <stop> <lead_cdeg>
+left_little_yaw <zero> <resume> <contact> <stop> <lead_cdeg>
+finger <stop_force>
+right_thumb_tip <zero> <resume> <contact> <stop> <lead_cdeg>
+right_thumb_pitch <zero> <resume> <contact> <stop> <lead_cdeg>
+right_thumb_yaw <zero> <resume> <contact> <stop> <lead_cdeg>
+finger <stop_force>
+right_index_tip <zero> <resume> <contact> <stop> <lead_cdeg>
+right_index_pitch <zero> <resume> <contact> <stop> <lead_cdeg>
+right_index_yaw <zero> <resume> <contact> <stop> <lead_cdeg>
+finger <stop_force>
+right_middle_tip <zero> <resume> <contact> <stop> <lead_cdeg>
+right_middle_pitch <zero> <resume> <contact> <stop> <lead_cdeg>
+right_middle_yaw <zero> <resume> <contact> <stop> <lead_cdeg>
+finger <stop_force>
+right_ring_tip <zero> <resume> <contact> <stop> <lead_cdeg>
+right_ring_pitch <zero> <resume> <contact> <stop> <lead_cdeg>
+right_ring_yaw <zero> <resume> <contact> <stop> <lead_cdeg>
+finger <stop_force>
+right_little_tip <zero> <resume> <contact> <stop> <lead_cdeg>
+right_little_pitch <zero> <resume> <contact> <stop> <lead_cdeg>
+right_little_yaw <zero> <resume> <contact> <stop> <lead_cdeg>

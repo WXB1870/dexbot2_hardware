@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -eo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+if [[ "${1:-}" != --check ]]; then
+    echo "底盘已接入 V18。请使用 ~/v18 接管，底盘随整机接管。"
+    exit 2
+fi
+source "$HOME/fzx/20261021/bindu/artifacts/tracer-adapter/motion-a83b672f3429-r3/source/artifacts/orin-navigation/env.sh"
+python3 - <<'PY'
+from v18_tracer import TracerConfig
+from bindu_runtime.tracer_adapter import TracerDevices
+from bindu_hardware.drivers.tracer_can import SocketCanTransport
+from base_io import Drive
+from tracer_wait import chassis_interface
+path='base18/tracer_v102.json'
+cfg=TracerConfig.load(path)
+p=cfg.load_profile(path)
+assert p.base_only and p.max_tick_gap<=cfg.command_timeout
+print('V18 CAN',chassis_interface(),p.base_speed('linear'),p.base_speed('angular'))
+PY
