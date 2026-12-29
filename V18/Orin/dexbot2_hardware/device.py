@@ -485,9 +485,10 @@ class Dexbot2RealSession:
         if self.history and sample.rt_ns == self.history[-1]:
             return False
         names = self.names if target is None else target
-        if (any(abs(sample.velocities.get(n, math.inf)) > self.tolerances['joint_velocity'] for n in names)
-                or (target is not None and any(abs(sample.reference[n] - q) > self.tolerances['joint_position']
-                                               for n, q in target.items()))):
+        if (not all(abs(sample.velocities.get(n, math.inf)) <= self.tolerances['joint_velocity'] for n in names)
+                or (target is not None and not all(
+                    abs(sample.reference.get(n, math.nan) - q) <= self.tolerances['joint_position']
+                    for n, q in target.items()))):
             self.history.clear()
             return False
         self.history.append(sample.rt_ns)

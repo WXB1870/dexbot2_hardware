@@ -1073,9 +1073,15 @@ class Dexbot2Real(Dexbot2Node):
         age = now - feedback.stamp
         if not 0 <= age <= self.teleop.config['feedback_max_age']:
             return 'feedback timestamp ahead' if age < 0 else 'feedback stale'
+        if feedback.arm_profile is None:
+            return 'waiting for RT arm speed and acceleration'
+        body = getattr(self.teleop, 'body', None)
+        required = self.device.arm_names | self.device.waist_names if body else self.device.arm_names
+        for name in sorted(required):
+            if not math.isfinite(feedback.velocities.get(name, math.nan)):
+                return 'missing RT velocity for ' + name
         for side in ('left', 'right'):
             frame = self.frames.get(side)
-            body = getattr(self.teleop, 'body', None)
             if body and frame is not None and frame.stop:
                 return 'VR stop latched'
             if frame is None or (body.input_error(frame) if body else not frame.valid):

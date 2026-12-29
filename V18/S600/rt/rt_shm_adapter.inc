@@ -6,6 +6,7 @@
 #include "simulation_restart.hpp"
 #include "hand_stream.hpp"
 #include "right_arm_pdo.hpp"
+#include "velocity_feedback.hpp"
 static robot_ipc::HandDriver ipc_hand_pose;
 // Static strings only. Report transitions on the existing console thread.
 static std::atomic<const char*> ipc_hand_notice[2]{};
@@ -15,6 +16,7 @@ static robot_ipc::ReceivedTrace ipc_received_trace;
 static robot_ipc::Limits ipc_limits;
 static robot_ipc::Gate ipc_gate;
 static robot_ipc::Feedback ipc_feedback;
+static robot_ipc::ArmSpeedStats ipc_speed_stats;
 static std::atomic<int> ipc_arm_request{0};
 static std::atomic<int> ipc_cli_armed{0};
 static robot_ipc::SoftImpedance ipc_soft;
@@ -130,7 +132,9 @@ static bool ipc_configure_limits()
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
 #include "profile18.inc"
 #endif
-static double ipc_arm_velocity_rad_s(std::size_t joint, const inputs_t& in)
+// Preserve the existing controller input for its rejection boundary and Kd.
+// Switching either to the corrected 0x606C scale requires separate commissioning.
+static double ipc_legacy_soft_input(std::size_t joint, const inputs_t& in)
 {
     return RVIZ_SIGN[joint] * double(in.velocity) / DEG_SCALE * robot_ipc::RAD;
 }
@@ -367,7 +371,7 @@ static void ipc_prepare(uint64_t now)
         std::array<double, robot_ipc::ARM_N> velocity{};
         for (int j = 0; j < NUM_JOINTS; ++j) {
             const auto *in = (const inputs_t *)ec_slave[JOINT_SLAVES[j]].inputs;
-            velocity[j] = ipc_arm_velocity_rad_s(j, *in);
+            velocity[j] = ipc_legacy_soft_input(j, *in);
         }
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
         {
@@ -719,14 +723,17 @@ static void ipc_publish(uint64_t now, bool stopping = false)
         for (std::size_t j = 0; j < robot_ipc::ARM_N; ++j) {
             const auto *in = (const inputs_t *)ec_slave[JOINT_SLAVES[j]].inputs;
             if (!in) continue;
-            ipc_feedback.velocity[j] = ipc_arm_velocity_rad_s(j, *in);
+            ipc_feedback.velocity[j] = robot_ipc::arm_feedback_rad_s(in->velocity, RVIZ_SIGN[j]);
+            if (!std::isfinite(ipc_feedback.velocity[j])) continue;
             ipc_feedback.velocity_mask |= uint64_t{1} << j;
         }
+        if (ipc_gate.state == robot_ipc::State::Active) ipc_speed_stats.observe(ipc_feedback, now);
         for (std::size_t j = 0; j < NUM_TIHU_JOINTS; ++j) {
             const auto *in = (const tihu_inputs_t *)ec_slave[TIHU_SLAVES[j]].inputs;
             if (!in || !std::isfinite(ipc_feedback.position[robot_ipc::BODY_BEGIN + j])) continue;
             const auto axis = robot_ipc::BODY_BEGIN + j;
             ipc_feedback.velocity[axis] = tihu_velocity_in_mech_frame(j, *in);
+            if (!std::isfinite(ipc_feedback.velocity[axis])) continue;
             ipc_feedback.velocity_mask |= uint64_t{1} << axis;
         }
     }

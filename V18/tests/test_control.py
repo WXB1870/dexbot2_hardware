@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 from types import SimpleNamespace as NS
 
-from dexbot2_hardware.device import Dexbot2RtObserver, receipt_state
+from dexbot2_hardware.device import Dexbot2RealSession, Dexbot2RtObserver, receipt_state
 from dexbot2_hardware.whole_body import BasePort
 from dexbot2_hardware.body_controls import BodyControls
 from dexbot2_hardware.position_loop import close_position_loop
@@ -60,6 +60,34 @@ class Receipts(unittest.TestCase):
         for ns, state in ((-1001,'future'), (-1000,'ok'), (100000000,'ok'), (100000001,'late'),
                           (199999999,'late'), (200000000,'expired'), (213000000,'expired')):
             self.assertEqual(receipt_state(s, (1,2), self.origin+ns, .1), state)
+
+
+class Velocity(unittest.TestCase):
+    def test_no_rest_from_missing_or_nonfinite_feedback(self):
+        profile = NS(control_period=.02, groups={'left_arm':['a'], 'right_arm':[]},
+                     feedback_tolerances={'joint_velocity':.02,'joint_position':.01})
+        session = Dexbot2RealSession(profile, NS(), (), None, None)
+        sample = NS(rt_ns=0, reference={'a':0.}, velocities={})
+        for velocity in ({}, {'a':math.nan}, {'a':math.radians(33.11)}):
+            sample.velocities = velocity
+            self.assertFalse(session._rest(sample))
+        sample.velocities = {'a':0.}
+        sample.reference['a'] = math.nan
+        self.assertFalse(session._rest(sample, {'a':0.}))
+        sample.reference['a'] = 0.
+        for i in range(3):
+            sample.rt_ns += 100_000_000
+            self.assertEqual(session._rest(sample, {'a':0.}), i == 2)
+
+    def test_preflight_requires_velocity_only_for_controlled_groups(self):
+        node = NS(teleop=NS(config={'feedback_max_age':.2}, body=True), frames={},
+                  device=NS(arm_names={'arm'}, waist_names={'body'}))
+        fb = NS(stamp=1., positions={}, arm_profile=None, velocities={'arm':0.})
+        self.assertIn('acceleration', Dexbot2Real._preflight(node, 1., fb))
+        fb.arm_profile = (.1,.2)
+        self.assertIn('velocity for body', Dexbot2Real._preflight(node, 1., fb))
+        node.teleop.body = None
+        self.assertIn('controller', Dexbot2Real._preflight(node, 1., fb))
 
 
 class PositionBudget(unittest.TestCase):

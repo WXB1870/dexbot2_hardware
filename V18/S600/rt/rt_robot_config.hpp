@@ -308,11 +308,6 @@ static inline float tihu_actual_pos_rad(const tihu_inputs_t *in)
     return in ? (float)((double)in->position / TIHU_ENCODER_COUNTS_PER_RAD) : NAN;
 }
 
-static inline float tihu_actual_vel_rad_s(const tihu_inputs_t *in)
-{
-    return in ? (float)((double)in->velocity / TIHU_ENCODER_COUNTS_PER_RAD) : NAN;
-}
-
 static inline float tihu_actual_current_a(const tihu_inputs_t *in)
 {
     return in ? (float)in->torque * 0.001f : NAN;

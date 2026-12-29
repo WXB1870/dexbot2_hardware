@@ -44,6 +44,7 @@
 #include <stdexcept>
 #include "ipc_mapping.hpp"
 #include "soft_impedance.hpp"
+#include "velocity_feedback.hpp"
 #include "rt_console.hpp"
 #include <Eigen/Dense>
 #include <pinocchio/parsers/urdf.hpp>
@@ -217,7 +218,6 @@ static std::atomic<unsigned> g_arm_csp_mt_start{0}, g_arm_csp_mt_end{0};
  *   0x60FF command:   100 raw per deg/s (drive owner, 2026-09-17)
  * The old EE path wrote deg_to_counts (65536/deg), ~655x too large. The
  * 2026-09-17 13:54 vff sweep used 1000/deg, i.e. 10x too large. Default off. */
-static constexpr double ARM_606C_PER_DEG_S = 1000.0;
 static constexpr double ARM_60FF_PER_DEG_S = 100.0;
 static constexpr int32_t ARM_CSP_VFF_MAX_RAW = 300;    /* 3 deg/s */
 static constexpr double ARM_CSP_VFF_SLEW_PER_CYCLE = 1.0 / 1000.0;
@@ -371,8 +371,7 @@ static double tihu_606c_to_output_deg_s(int j, int32_t velocity_raw)
         g_tihu_reduction_ratio[j] <= 0) {
         return NAN;
     }
-    return (double)velocity_raw * 360.0 /
-           (65536.0 * (double)g_tihu_reduction_ratio[j]);
+    return robot_ipc::tihu_output_deg_s(velocity_raw, g_tihu_reduction_ratio[j]);
 }
 
 /* Persistent software mechanical coordinates.  These never rewrite the
@@ -510,7 +509,10 @@ static double tihu_raw_to_mech_deg(int j, int32_t raw)
 
 static double tihu_velocity_in_mech_frame(int joint, const tihu_inputs_t& input)
 {
-    return g_tihu_mech_sign[joint].load(std::memory_order_relaxed) * tihu_actual_vel_rad_s(&input);
+    if (!g_tihu_position_control_mode_valid[joint] || !g_tihu_reduction_ratio_valid[joint] ||
+        !g_tihu_mech_zero_valid[joint].load(std::memory_order_relaxed)) return NAN;
+    return robot_ipc::tihu_feedback_rad_s(input.velocity, g_tihu_reduction_ratio[joint],
+        g_tihu_position_control_mode[joint], g_tihu_mech_sign[joint].load(std::memory_order_relaxed));
 }
 
 static int tihu_mech_deg_to_raw(int j, double mech_deg, int32_t *raw)
@@ -5491,7 +5493,6 @@ static void *ecat_loop(void *ptr)
             }
 
             float actual_pos_rad = tihu_actual_pos_rad(in);
-            const float actual_vel_rad_s = tihu_actual_vel_rad_s(in);
             const float actual_current_a = tihu_actual_current_a(in);
             const int32_t velocity_raw = in->velocity;
             float position_diff_vel_rad_s = 0.0f;
@@ -5627,15 +5628,15 @@ static void *ecat_loop(void *ptr)
              * motion safety and keep 0x606C raw as a diagnostic channel. */
             const float safety_vel_rad_s = position_diff_vel_rad_s;
             const int feedback_valid = std::isfinite(actual_pos_rad) &&
-                                       std::isfinite(actual_vel_rad_s) &&
+                                       std::isfinite(safety_vel_rad_s) &&
                                        std::isfinite(actual_current_a);
             const float abs_vel_rad_s = fabsf(safety_vel_rad_s);
             if (!feedback_valid) {
                 if (!g_tihu_quick_stop) {
                     printf("\nTiHu safety stop: %s/S%u non-finite feedback "
-                           "pos=%g pdo_vel=%g current=%g\n",
+                           "pos=%g diff_rad_s=%g 606C_raw=%+d current=%g\n",
                            TIHU_LABELS[j], slave, actual_pos_rad,
-                           actual_vel_rad_s, actual_current_a);
+                           safety_vel_rad_s, velocity_raw, actual_current_a);
                 }
                 g_tihu_quick_stop = 1;
                 stop_requested = 1;
@@ -7031,7 +7032,7 @@ static int dual_arm_enddrag_test(char *ifname, const char *urdf_path)
                     printf("  %s/S%u sw=0x%04X state=%s pos=%.4f rad vel=%.4f rad/s\n",
                            TIHU_LABELS[j], TIHU_SLAVES[j], in->statusword,
                            cia402_state_name(in->statusword),
-                           tihu_actual_pos_rad(in), tihu_actual_vel_rad_s(in));
+                           tihu_actual_pos_rad(in), tihu_606c_to_output_deg_s(j, in->velocity) * robot_ipc::RAD);
                 }
             }
             exit_code = 1;
@@ -7155,6 +7156,10 @@ cleanup:
     if (g_tihu_quick_stop || g_any_fault) exit_code = 1;
     if (g_tihu_quick_stop || g_any_fault) print_fault_codes_once();
     ipc_print_hand_guard_summary(); // non-RT, after all control/CLI threads joined
+    printf("Arm 606C shadow (active): cycles=%llu above_10deg_s=%llu first_rt_ns=%llu peak_deg_s=%.3f axis=%s\n",
+           (unsigned long long)ipc_speed_stats.cycles, (unsigned long long)ipc_speed_stats.above_ten,
+           (unsigned long long)ipc_speed_stats.first_ns, ipc_speed_stats.peak_rad_s / robot_ipc::RAD,
+           ipc_speed_stats.peak_rad_s ? robot_ipc::NAMES[ipc_speed_stats.peak_joint] : "none");
 
 cleanup_no_threads:
     /* Some startup failures can occur after the realtime thread has been
