@@ -168,6 +168,30 @@ class Collision(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'OBSERVATION_LOST'):
             self.guard.admit(pose,ref,target,point,expired,retreat=(ref,{'left_joint1'},.02))
 
+    def test_blocked_partner_does_not_trap_touching_hand(self):
+        # Right hand touches the shin. The left hand starts just clear,
+        # but its requested step would introduce a second contact.
+        q = np.zeros(19)
+        q[5:12], q[12:] = self.LEFT, self.RIGHT
+        q[5] += .0055
+        self.assertEqual(set(self.g.contacts(q)), {('xiaotui_Link', 'right_hand')})
+        pose = dict(zip(self.g.joints, q))
+        ref = {n: pose[n] for n in self.guard.names}
+        preview = Mock(pinned=Mock(return_value=(None, 0.)))
+        requested = {'left_joint2', 'left_joint3', 'right_joint2'}
+        for step in (.01, -.01):
+            target = dict(ref, left_joint2=ref['left_joint2']-.03,
+                          left_joint3=ref['left_joint3']+.03, right_joint2=ref['right_joint2']+step)
+            result, scale, _ = self.guard.admit(pose, ref, target, preview, StreamProgress(self.cfg),
+                                                retreat=(ref, requested, .06))
+            if step > 0:
+                self.assertEqual(result, ref)
+                self.assertEqual(scale, 0.)
+            else:
+                self.assertEqual(result, dict(ref, right_joint2=target['right_joint2']))
+                self.assertGreater(scale, 0.)
+                self.assertFalse(self.g.contacts(self.g.vector({**pose, **result})))
+
     def test_only_identical_straight_paths_are_shared(self):
         guard = self.guard
         zeros = np.zeros(19)

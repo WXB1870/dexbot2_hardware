@@ -673,8 +673,9 @@ class TeleopCollisionGuard:
         self.config = config
         self.profile = profile
         # Only a hand against the shin leaves the opposite arm independent.
-        self.free_arm = {
-            frozenset(('xiaotui_Link', side+'_hand')): frozenset(profile.groups[partner])
+        self.contact_arms = {
+            frozenset(('xiaotui_Link', side+'_hand')): (
+                frozenset(profile.groups[partner]), profile.groups[side+'_arm'])
             for side,partner in (('left','right_arm'), ('right','left_arm'))
         }
         self.latest_clear = None
@@ -893,8 +894,8 @@ class TeleopCollisionGuard:
         if not requested or dt == 0.:
             deadline.check(time.monotonic())
             return hold, 1. if not requested else 0., reason
-        free = (self.free_arm.get(frozenset(next(iter(pending))), frozenset())
-                if len(pending) == 1 else frozenset()).intersection(requested)
+        arms = self.contact_arms.get(frozenset(next(iter(pending)))) if len(pending) == 1 else None
+        free = arms[0].intersection(requested) if arms else frozenset()
         delta = {n:target[n]-reference[n] if n in requested and n not in free else 0.
                  for n in self.names}
         length = max(map(abs,delta.values()))
@@ -943,10 +944,15 @@ class TeleopCollisionGuard:
         if permits(trial):
             return trial, factor * (scale if length else 1.), reason
         if free and length:
-            partner = {n:trial[n] if n in free else hold[n] for n in self.names}
-            partner, factor = self._limit_step(hold,partner,constraints)
-            if partner != hold and permits(partner):
-                return partner, factor, reason
+            # If the partner is also blocked, try the touching arm alone.
+            # Holding other axes changes relative motion. Recheck both paths.
+            for arm, rate_scale in zip(arms, (1., scale)):
+                single = {n:trial[n] if n in arm else hold[n] for n in self.names}
+                if single == hold or single == trial:
+                    continue
+                single, factor = self._limit_step(hold,single,constraints)
+                if single != hold and permits(single):
+                    return single, factor * rate_scale, reason
         deadline.check(time.monotonic())
         return hold,0.,reason
 
