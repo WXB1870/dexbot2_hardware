@@ -1,4 +1,5 @@
 #include <cstdio>
+#include "velocity_feedback.hpp"
 // Preserve V18's single-argument presets after rounding, including 30/300.
 // A 30/60 ramp with a 3-degree target budget would only track about 6 deg/s.
 static bool parse_arm_profile(const char* line, uint64_t& result) {
@@ -6,7 +7,7 @@ static bool parse_arm_profile(const char* line, uint64_t& result) {
     char extra;
     int consumed = 0;
     if (std::sscanf(line, " %lf%n", &v, &consumed) != 1 ||
-        !std::isfinite(v) || v < 0. || v > 80.) return false;
+        !std::isfinite(v) || v < 0. || v > robot_ipc::ARM_CSP_MAX_DEG_S) return false;
     if (line[consumed] && !std::strchr(" \t\r\n", line[consumed])) return false;
     consumed += std::strspn(line + consumed, " \t\r\n");
     const long speed = std::lround(100.*v);

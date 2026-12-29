@@ -1,6 +1,7 @@
 #pragma once
-#include "ipc_protocol.hpp"
+#include "velocity_feedback.hpp"
 #include "accel_limited_profile.hpp"
+#include <limits>
 namespace robot_ipc {
 // Software torque overlay, not firmware 0x60FB gains. Bounded conservative
 // commissioning values; not a certified collaborative/safety-rated controller.
@@ -14,12 +15,23 @@ struct SoftImpedance {
     bool initialized = false;
     uint64_t previous_mode = 0;
     bool step(const Command& c, const std::array<double, N>& actual,
-              const std::array<double, ARM_N>& velocity, const Limits& limits) noexcept {
+              const std::array<double, ARM_N>& velocity_rad_s, const Limits& limits) noexcept {
         if (!gains_valid(c)) return false;
+        double speed_limit = ARM_SPEED_MARGIN_RAD_S;
+#ifdef ARM_CSP_ALL_SWITCH_PROBE
+        // Both position modes use the drive profile. Leave room for tracking
+        // transients in feedback only, without changing the reference ramp.
+        if (c.arm_mode != 0) {
+            if (!(csp_speed >= 0 && csp_speed <= ARM_CSP_MAX_DEG_S * RAD)) return false;
+            // Profile (0.01 deg/s) and PDO (0.001 deg/s) round differently at equality.
+            constexpr double rounding = 4 * std::numeric_limits<double>::epsilon();
+            speed_limit = std::min(ARM_CSP_MAX_DEG_S * RAD, csp_speed + ARM_SPEED_MARGIN_RAD_S + rounding);
+        }
+#endif
         for (std::size_t j = 0; j < ARM_N; ++j)
-            if (!std::isfinite(actual[j]) || !std::isfinite(velocity[j]) ||
+            if (!std::isfinite(actual[j]) || !std::isfinite(velocity_rad_s[j]) ||
                 actual[j] < limits.low[j] - RAD || actual[j] > limits.high[j] + RAD ||
-                std::abs(velocity[j]) > 10 * RAD) return false;
+                std::abs(velocity_rad_s[j]) > speed_limit) return false;
         for (std::size_t j = 0; j < ARM_N; ++j) {
             if (!initialized || c.arm_mode == 0 || previous_mode != c.arm_mode) {
                 reference[j] = actual[j];
@@ -46,7 +58,7 @@ struct SoftImpedance {
             kp[j] += std::clamp(want_kp - kp[j], -5.0 * .001, 5.0 * .001);
             kd[j] += std::clamp(want_kd - kd[j], -1.0 * .001, 1.0 * .001);
             const double want_tau = c.arm_mode == 1 ?
-                std::clamp(kp[j] * (reference[j] - actual[j]) - kd[j] * velocity[j], -tau_max(j), tau_max(j)) : 0;
+                std::clamp(kp[j] * (reference[j] - actual[j]) - kd[j] * velocity_rad_s[j], -tau_max(j), tau_max(j)) : 0;
             const double slew = (j % 7 < 4 ? 1.0 : 0.5) * .001;
             tau[j] += std::clamp(want_tau - tau[j], -slew, slew);
         }

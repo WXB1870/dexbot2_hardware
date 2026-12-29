@@ -17,6 +17,13 @@ int main() {
     assert(std::isnan(tihu_feedback_rad_s(0, 0, 0, 1)));
     assert(std::isnan(tihu_feedback_rad_s(0, 100, 1, 1)));
     assert(std::isnan(tihu_feedback_rad_s(0, 100, 0, 0)));
+    // Same physical motion encoded independently by 0x6064 and 0x606C.
+    for (int sign : {-1, 1}) {
+        const double arm_diff = sign * (32768. / 65536.) * RAD / .020;
+        const double tihu_diff = sign * (128. / 262144.) * 360 * RAD / .025;
+        assert(std::abs(arm_feedback_rad_s(25000, sign) - arm_diff) < 1e-12);
+        assert(std::abs(tihu_feedback_rad_s(128000, 100, 0, sign) - tihu_diff) < 1e-12);
+    }
     ArmSpeedStats stats;
     Feedback fb{};
     fb.velocity[10] = speed;
@@ -33,10 +40,46 @@ int main() {
     assert(stats.peak_joint == 10 && stats.peak_rad_s == speed);
     SoftImpedance soft;
     std::array<double, ARM_N> v{};
-    v[10] = 10*RAD;
+    v[10] = arm_feedback_rad_s(10000, 1);
     assert(soft.step({}, {}, v, {}));
-    v[10] = speed;
+    v[10] = arm_feedback_rad_s(10001, -1);
     assert(!soft.step({}, {}, v, {}));
+    Command compliant{};
+    compliant.arm_mode = 1;
+    compliant.arm_kd[10] = 1.;
+    v[10] = arm_feedback_rad_s(5000, -1);
+    for (int i = 0; i < 1100; ++i) assert(soft.step(compliant, {}, v, {}));
+    assert(std::abs(soft.tau[10] - 5.*RAD) < 1e-12);
+#ifdef ARM_CSP_ALL_SWITCH_PROBE
+    Command position{};
+    position.arm_mode = 2;
+    position.arm_kp.fill(300.);
+    SoftImpedance drive;
+    drive.csp_speed = 30 * RAD;
+    drive.csp_accel = 300 * RAD;
+    v[10] = speed;
+    assert(drive.step(position, {}, v, {}) && drive.overlay_zero());
+    assert(drive.step(compliant, {}, v, {}));
+    assert(!drive.step({}, {}, v, {}));
+    for (int centideg = 0; centideg <= 8000; ++centideg) {
+        drive.csp_speed = profile_speed(arm_profile(centideg, 2 * centideg)) * RAD;
+        const int raw_limit = std::min(80000, centideg * 10 + 10000);
+        for (int sign : {-1, 1}) {
+            v[10] = arm_feedback_rad_s(raw_limit, sign);
+            assert(drive.step(position, {}, v, {}));
+            v[10] = arm_feedback_rad_s(raw_limit + 1, sign);
+            assert(!drive.step(position, {}, v, {}));
+        }
+    }
+    v[10] = arm_feedback_rad_s(1, 0);
+    assert(!drive.step(position, {}, v, {}));
+    v[10] = 0;
+    drive.csp_speed = NAN;
+    assert(!drive.step(position, {}, v, {}));
+#else
+    v[10] = arm_feedback_rad_s(10001, 1);
+    assert(!soft.step(compliant, {}, v, {}));
+#endif
     std::printf("0x606C arm %.2f deg/s, ratio %.3f, shadow crossings %llu/%llu\n",
         speed/RAD, speed/(33110./65536.*RAD), (unsigned long long)stats.above_ten,
         (unsigned long long)stats.cycles);

@@ -132,11 +132,9 @@ static bool ipc_configure_limits()
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
 #include "profile18.inc"
 #endif
-// Preserve the existing controller input for its rejection boundary and Kd.
-// Switching either to the corrected 0x606C scale requires separate commissioning.
-static double ipc_legacy_soft_input(std::size_t joint, const inputs_t& in)
+static double ipc_arm_velocity_rad_s(std::size_t joint, const inputs_t& in)
 {
-    return RVIZ_SIGN[joint] * double(in.velocity) / DEG_SCALE * robot_ipc::RAD;
+    return robot_ipc::arm_feedback_rad_s(in.velocity, RVIZ_SIGN[joint]);
 }
 static bool ipc_read_actual(uint64_t now, unsigned& hand_faults)
 {
@@ -368,10 +366,10 @@ static void ipc_prepare(uint64_t now)
             }
         }
         publish_tihu_command(offsets, 1);
-        std::array<double, robot_ipc::ARM_N> velocity{};
+        std::array<double, robot_ipc::ARM_N> velocity_rad_s{};
         for (int j = 0; j < NUM_JOINTS; ++j) {
             const auto *in = (const inputs_t *)ec_slave[JOINT_SLAVES[j]].inputs;
-            velocity[j] = ipc_legacy_soft_input(j, *in);
+            velocity_rad_s[j] = ipc_arm_velocity_rad_s(j, *in);
         }
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
         {
@@ -384,7 +382,7 @@ static void ipc_prepare(uint64_t now)
                 __atomic_store_n(&ipc_mapping.get()->reserved[2], profile, __ATOMIC_RELEASE);
         }
 #endif
-        if (!ipc_soft.step(ipc_gate.accepted, ipc_actual, velocity, ipc_limits)) {
+        if (!ipc_soft.step(ipc_gate.accepted, ipc_actual, velocity_rad_s, ipc_limits)) {
             ipc_stop(robot_ipc::Error::Feedback, "手臂控制"); return;
         }
 #ifdef ARM_CSP_ALL_SWITCH_PROBE
@@ -723,7 +721,7 @@ static void ipc_publish(uint64_t now, bool stopping = false)
         for (std::size_t j = 0; j < robot_ipc::ARM_N; ++j) {
             const auto *in = (const inputs_t *)ec_slave[JOINT_SLAVES[j]].inputs;
             if (!in) continue;
-            ipc_feedback.velocity[j] = robot_ipc::arm_feedback_rad_s(in->velocity, RVIZ_SIGN[j]);
+            ipc_feedback.velocity[j] = ipc_arm_velocity_rad_s(j, *in);
             if (!std::isfinite(ipc_feedback.velocity[j])) continue;
             ipc_feedback.velocity_mask |= uint64_t{1} << j;
         }
