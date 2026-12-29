@@ -827,7 +827,22 @@ class Dexbot2Real(Dexbot2Node):
                                'input_expired' if mono>=events.input_until else 'feedback_expired')
             return
         now_ns = self.get_clock().now().nanoseconds
-        receipt = receipt_state(self.observer.sample, self.real_session.identity, now_ns, self.rt_ack_timeout)
+        sample = self.observer.latest(mono)
+        receipt = receipt_state(sample, self.real_session.identity, now_ns, self.rt_ack_timeout)
+        # Only age loss in an otherwise active, healthy stream is recoverable.
+        # Session faults and source/feedback expiry still end this authority.
+        if (receipt == 'expired' and state in ('active','arm_pause') and base
+                and sample.positions is not None and sample.status.arm_mode == self.real_session.CSP
+                and sample.csp_mask == self.real_session.ALL_CSP
+                and sample.drive_csp_kp == self.real_session.drive_gains):
+            if self.last_receipt_state != receipt:
+                self.last_control_exit = self._control_record('ack_expired', now_ns)
+                self.last_receipt_state = receipt
+                base.receipt_timeout(sample, self.control_epoch)
+                if hands:
+                    hands.cancel()
+            base.check_recovery(self.control_epoch, sample, False, False, None)
+            return
         if receipt not in ('ok','late'):
             self._end_controls('ack_' + receipt)
             return
@@ -835,6 +850,12 @@ class Dexbot2Real(Dexbot2Node):
             self._control_record('ack_' + receipt, now_ns)
             self.last_receipt_state = receipt
         accepted = receipt == 'ok'
+        if base and base.recovery is not None:
+            neutral = bool(cmd and cmd[1] is not None and not any(cmd[1])
+                           and state == 'active' and all(not f.buttons and self.teleop.body.centered(f)
+                                                        for f in events.pair))
+            base.check_recovery(self.control_epoch, sample, accepted and state == 'active',
+                                neutral, cmd[0] if cmd else None)
         # An accepted arm hold or slide is still an active operator session.
         if state=='park':
             if hands is not None:
@@ -1426,7 +1447,7 @@ class Dexbot2Real(Dexbot2Node):
         return self.real_session.limit_mpc_position(name, position, self.observer.sample)
 
     def _abort(self, reason):
-        self._end_controls()
+        self._end_controls(reason)
         now, mono = self._now(), time.monotonic()
         self.release_after_stop = False
         if reason == 'DEXBOT2_TRACER_FEEDBACK_LOST' and self.engine.lease_id:

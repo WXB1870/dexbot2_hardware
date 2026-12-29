@@ -118,6 +118,7 @@ class Drive:
         self.phase = 'waiting'
         self.ack = -1.
         self.epoch = self.rejoin_epoch = None
+        self.receipt_stop = None
         self.last = self.received = self.previous = -math.inf
         self.idle_until = self.wait_since = -math.inf
         self.rest_after = self.stop_at = None
@@ -130,6 +131,7 @@ class Drive:
         self.reason = ''
 
     def halt(self, reason='', *, short_gap=False):
+        self.receipt_stop = None
         if reason:
             self.reason = reason
         self.rejoin_epoch = self.epoch if short_gap else None
@@ -200,8 +202,18 @@ class Drive:
             self.idle_until=min(self.received+GAP_LIMIT,until)
 
     def packet(self, op, epoch, stamp, x, w, token=None, idle_until=0.):
-        if token is not None and op in ('arm','stop'):
+        if token is not None and op in ('arm','stop','receipt_stop'):
             self.ack = token
+        if op=='receipt_stop':
+            # A stop always wins. Only a healthy driver actually relinquishing
+            # this epoch can return a one-shot receipt for the request.
+            eligible = (epoch is not None and self.epoch == epoch and not self.closing
+                        and self.phase=='armed' and self.d.armed and not self.d.fault
+                        and self.clock() < self.idle_until and not x and not w)
+            self.halt('上身回执超时')
+            if eligible and self.phase=='stopping':
+                self.receipt_stop = token
+            return
         if op in ('stop','close'):
             self.closing |= op=='close'
             self.halt()
@@ -246,6 +258,7 @@ class Drive:
             if self.phase!='ready' or epoch is None or x or w:
                 return
             self.rejoin_epoch=None
+            self.receipt_stop=None
             try:
                 self.d.arm()
             except (RuntimeError,ValueError,OSError) as exc:
@@ -416,6 +429,7 @@ class Drive:
     def report(self):
         d=self.d
         return dict(at=self.clock(),ack=self.ack,phase=self.phase,epoch=self.epoch,fault=self.reason,
+                    receipt_stop=self.receipt_stop if self.phase=='ready' else None,
                     rejoin_epoch=self.rejoin_epoch if self.phase=='ready' else None,
                     last_brake=self.brake_record.copy(),
                     still=bool(not d.fault and d.motion and not any(self.target) and not any(self.speed)
