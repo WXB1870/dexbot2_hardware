@@ -60,6 +60,11 @@ class BodyControls:
         return len(right.stick) == 2 and all(abs(v) <= cls.DEADZONE for v in right.stick)
 
     @classmethod
+    def released(cls, frame):
+        return (not frame.buttons and 0 <= frame.grip < .3 and 0 <= frame.trigger <= .02
+                and cls.centered(frame))
+
+    @classmethod
     def operator_input(cls, left, right):
         """Only for pairs already accepted by the V18 stream."""
         stick = left.stick

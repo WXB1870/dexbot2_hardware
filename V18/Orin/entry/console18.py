@@ -257,7 +257,7 @@ def supervise(entry):
             return True
         if not wait_ready():
             return 1 if pending.returncode else 0
-        prompt='2/3  已就绪 · 松开握把和扳机，摇杆回中，回车接管。'
+        prompt='2/3  已就绪 · 松开握把和扳机，摇杆回中，确认双臂周围无人后回车接管。手与小腿模型重叠时，对应手臂会自动小幅外抬。'
         say(prompt)
         while not exiting and server.poll() is None:
             if needs_release and pending is not None and pending.poll() is not None:

@@ -503,7 +503,8 @@ class Dexbot2Node(Node):
                     if pairs:
                         labels = {'left_hand':'左手','right_hand':'右手','xiaotui_Link':'小腿'}
                         detail = '、'.join('/'.join(labels.get(n,n) for n in pair) for pair in sorted(pairs))
-                        self.get_logger().warn('模型重叠，限制相关运动方向。' + detail)
+                        action = '尝试小幅外抬脱离' if getattr(source, 'takeover_lift', None) else '限制相关运动方向'
+                        self.get_logger().warn(f'模型重叠，{action}。' + detail)
                     else:
                         self.get_logger().info('模型重叠已解除。')
                 blocked = source.guard.live_pairs is None and source.status.get('geometry_scale') == 0. and source.status.get('reason')
@@ -1070,9 +1071,7 @@ class Dexbot2Real(Dexbot2Node):
             # Re-entry requires both controllers at rest. A held trigger or
             # displaced stick must not carry motion into a new session.
             for side in ('left','right'):
-                f=self.frames[side]
-                if (f.buttons or not 0<=f.grip<.3 or not 0<=f.trigger<=.02
-                        or not body.centered(f)):
+                if not body.released(self.frames[side]):
                     return 'release controls'
         return 'ready' if self.teleop._warm_ready(feedback) else 'warming IK worker'
 

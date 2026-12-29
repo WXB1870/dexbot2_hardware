@@ -1,12 +1,16 @@
 """Use the V18 URDF and the repository's identical collision meshes."""
 import json
+from contextlib import nullcontext
 from pathlib import Path
 import tempfile
+import time
+from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
 from bindu_contracts.profile import Profile
+from dexbot2_hardware.device import Dexbot2Device
 from dexbot2_hardware.teleop import (
     CollisionCheckTimeout, Dexbot2BimanualTeleop, StreamProgress, TeleopCollisionGuard, TeleopSolver)
 
@@ -43,7 +47,8 @@ class Collision(unittest.TestCase):
         for f in (root/'Orin/urdf').glob('*.urdf'):
             (model/f.name).write_bytes(f.read_bytes())
         (model/'collision_meshes').symlink_to(root.parent/'urdf/collision_meshes')
-        cls.cfg = json.loads((root/'Orin/config/teleop_dexbot2_bimanual.json').read_text())
+        cls.tool_config = root/'Orin/config/teleop_dexbot2_bimanual.json'
+        cls.cfg = json.loads(cls.tool_config.read_text())
         cls.profile = Profile.load(root/'Orin/entry/profile_s600_abi5_arm30.json')
         cls.urdf = model/'dexbot2_kinematic.urdf'
         cls.guard = TeleopCollisionGuard(cls.urdf,cls.cfg,cls.profile)
@@ -138,6 +143,162 @@ class Collision(unittest.TestCase):
         self.assertLessEqual(gap, 0.)
         self.assertTrue(any(d == 0 and np.any(row) for d,row in rows))
         self.assertLess(len(calls),len(list(cad._nearby(.05))))
+
+    # 2026-12-29 Orin timing logs, nearest complete sample to the first guard_end.
+    # Local time, expected sides, measured radians (L7, R7, body4), CSP overrides.
+    TAKEOVERS = (
+        ('13:14:55', ('left', 'right'),  # 5741
+         (-0.14449300073555715, 0.013959225169759336, -0.057880610499564146, 1.2519104831332446,
+          -0.00014700649217237394, 0.04892120396031958, 0.00044101947651712184, 0.19726833142543942,
+          0.025078189036949163, -0.00019467707568479232, -1.296558911440641, 0.0000167779148674992,
+          -0.032271120825144176, -0.00013901700890213623, -0.0012223909403463703, -0.0007190534943213944,
+          0.006183860051163991, -0.007717840839049632),
+         dict(left_joint2=0.013958426221432311, left_joint3=-0.05787981155123712,
+              left_joint7=0.00037843519090025973, right_joint1=0.19726673352878538,
+              right_joint4=-1.2965597103889681, right_joint7=-0.00013981595722916,
+              datui_joint=-0.0012463593901570836, toubu_joint=-0.007358314091888935)),
+        ('13:21:48', ('left',),  # 8137
+         (-0.1446623777808862, 0.013981595722916, -0.057842260979867006, 1.2519088852365905,
+          -0.00012942962897785097, 0.04858884145627768, 0.0003547330571985545, 0.21787640457269059,
+          -0.03502829150170321, -0.12594754585257237, -1.227317255730799, -0.03609888225991507,
+          -0.01247318128149512, -0.04016153450283094, -0.0012223909403463703, 0.00009587379924285257,
+          -0.03911651009108385, -0.07415838371434647),
+         dict(left_joint3=-0.05784146203153998, left_joint7=0.00035286884443549906,
+              right_joint7=-0.04016313239948499)),
+        ('13:42:49', (),  # 10123
+         (0.046501988426091594, 0.03546691413323926, 0.14586239816807592, 0.9175569998604125,
+          0.19834850956357555, 0.32715655674300204, 0.07690037437269205, 0.7156947155545864,
+          -0.3398686235742773, -1.0831084142835532, 0.11038270086160426, -1.0411710839658574,
+          -1.3228523008829933, 1.41429033901421, -0.3902303313682207, 0.19229887283135155,
+          -0.05198756763943681, -0.20958012514487573),
+         dict(left_joint3=0.1458615992197489, left_joint6=0.32715735569132903,
+              right_joint1=0.7156955145029134, right_joint2=-0.33986942252260427,
+              right_joint5=-1.0411718829141845)),
+        ('15:13:42', ('right',),  # 12670
+         (-0.24486008536959142, 0.16074041391391258, -0.06978174477891025, 1.0918124236742592,
+          -0.0001486043888264215, 0.008449677506603408, -0.005790777474268295, 0.32297645909601364,
+          0.036410472107454336, 0.004862665834375681, -1.0596675366847847, 0.00022450447989367977,
+          -0.014707040803853585, -0.0005704491054949728, 0.0014620754384535018, 0.000503337446024976,
+          0.000335558297349984, -0.0013901700890213624),
+         dict(left_joint1=-0.24485955273737342, left_joint7=-0.005792375370922343,
+              right_joint2=0.036411537371890366)),
+        ('16:31:12', (),  # 17108
+         (-0.05883775059533863, 0.004664260333164778, 0.3328290898648708, 0.9909595784573945,
+          0.23339038318683816, -0.055378304339325696, 0.4341820767344524, 0.6271568598504661,
+          -0.005443234952012955, 0.09881259750575501, -0.2034681704431439, -0.2392490712689035,
+          0.19598681830889328, -0.13511654316960617, 0.0014620754384535018, -0.00083889574337496,
+          0.0003595267471606972, -0.004937500661006907),
+         dict(left_joint7=0.43404918499605744, right_joint1=0.6271576587987931,
+              right_joint2=-0.005444033900339979, right_joint3=0.09881179855742799,
+              right_joint7=-0.1351173421179332, datui_joint=0.0014381069886427887,
+              toubu_joint=-0.004697816162899776)),
+        ('16:59:29', (),  # 18406
+         (-0.0581378718608658, -0.000409061543436171, 0.33773942628275894, 1.1217090700714887,
+          0.27276735043253175, -0.07105047472222399, 0.4128725269560744, 0.6265912044349332,
+          -0.010390322992944147, 0.108995992882, -0.20388202567654218, -0.21511284230951536,
+          0.19599161199885543, -0.1577571408608058, 0.0017496968361820596, -0.0017736652859927727,
+          0.2175616189318432, 0.1256186454579476),
+         dict(left_joint2=-0.0004101268078722027, left_joint6=-0.07105207261887804,
+              right_joint1=0.6265922696993693, right_joint2=-0.010390855625162164,
+              datui_joint=0.0017736652859927727)),
+    )
+
+    def _takeover(self):
+        robot = NS(tool_config=self.tool_config, urdf=self.urdf, profile=self.profile)
+        with patch('dexbot2_hardware.teleop.ProcessPoolExecutor'):
+            return Dexbot2BimanualTeleop(robot)
+
+    def _frame(self, motion, i, measured, rt, trigger=0.):
+        # Neutral IK and pinned RT points. No driver, execution engine or ROS.
+        now = 1. + i * .02
+        pose = tuple(map(float, np.eye(4).flat))
+        motion.frames = {
+            side: NS(side=side, source_id='vr', seq=i, stamp=now, valid=True, pose=pose,
+                     head_pose=pose, head_source_id='vr', head_stamp=now, head_age_s=0., head_seq=i,
+                     mapping='whole_body_v1', grip=0., trigger=trigger, buttons=0, stick=(0., 0.),
+                     clutch_seq=0, init=False, stop=False)
+            for side in ('left', 'right')}
+        fb = NS(positions=Dexbot2Device._with_passive_joints(measured), reference=rt,
+                arm_profile=tuple(np.radians([30., 300.])), rt_ns=i*20000000, stamp=now)
+        def point(target):
+            return None, 0.
+        point.pinned = point
+        execution = NS(engine=None, active_epoch=1, last_observed=now-.02, reference=rt,
+                       checked_frame=Mock(return_value=nullcontext(point)), submit_teleop=Mock(return_value=True))
+        values = [rt[n] for n in motion.arm_names]
+        motion.worker.submit.return_value.result.return_value = ((values, None, {}, False), 0, 0)
+        # Queue the idle solve and consume it against the same fresh sample.
+        for _ in range(2):
+            motion._advance_motion(execution, fb, now, time.monotonic())
+        execution.checked_frame.assert_called_once_with(now, motion.guard.names)
+        execution.submit_teleop.assert_called_once()
+        return execution.submit_teleop.call_args.args[1]
+
+    def test_takeover_hand_shin_lift(self):
+        motion = self._takeover()
+        for stamp, sides, angles, csp in self.TAKEOVERS:
+            with self.subTest(stamp=stamp):
+                motion.reset(1.)
+                measured = dict(zip(motion.guard.names, angles, strict=True))
+                start = rt = {**measured, **csp}
+                active = {('xiaotui_Link', side+'_hand') for side in sides}
+                def contacts(q):
+                    return set(self.g.contacts(self.g.vector(Dexbot2Device._with_passive_joints(q)), True))
+                self.assertEqual(contacts(measured), active)
+                self.assertEqual(contacts(rt), active)
+                self.assertEqual(self._frame(motion, 1, measured, rt), rt)
+                for i in range(2, 130):
+                    # Ideal following after the recorded first sample.
+                    goal = self._frame(motion, i, rt, rt)
+                    if not active:
+                        self.assertEqual(goal, rt)
+                        break
+                    self.assertNotEqual(goal, rt)
+                    allowed = {}
+                    if ('xiaotui_Link', 'left_hand') in active:
+                        allowed['left_joint2'] = 1.
+                    if ('xiaotui_Link', 'right_hand') in active:
+                        allowed.update(right_joint1=.4, right_joint2=-1.)
+                    for n in rt:
+                        if n not in allowed:
+                            self.assertEqual(goal[n], rt[n], n)
+                            continue
+                        self.assertGreaterEqual((goal[n]-rt[n])/allowed[n], 0.)
+                        self.assertLessEqual((goal[n]-rt[n])/allowed[n], .001 + 1.e-12)
+                        self.assertLessEqual((goal[n]-start[n])/allowed[n], np.radians(7.))
+                    remaining = contacts(goal)
+                    self.assertLessEqual(remaining, active)
+                    active, rt = remaining, goal
+                self.assertFalse(active)
+                self.assertIsNone(motion.takeover_lift)
+
+    def test_takeover_lift_cancelled_by_operator(self):
+        motion = self._takeover()
+        _, _, angles, csp = self.TAKEOVERS[3]
+        rt = {**dict(zip(motion.guard.names, angles)), **csp}
+        # Construction alone does not arm automatic motion.
+        self.assertEqual(self._frame(motion, 1, rt, rt), rt)
+        self.assertEqual(self._frame(motion, 2, rt, rt), rt)
+        motion.reset(1.)
+        self.assertEqual(self._frame(motion, 1, rt, rt), rt)
+        goal = self._frame(motion, 2, rt, rt)
+        self.assertLess(goal['right_joint2'], rt['right_joint2'])
+        self.assertEqual(self._frame(motion, 3, goal, goal, trigger=.2), goal)
+        self.assertEqual(self._frame(motion, 4, goal, goal), goal)
+
+    def test_takeover_lift_requires_current_contact_and_tracking(self):
+        motion = self._takeover()
+        _, _, angles, csp = self.TAKEOVERS[3]
+        start = {**dict(zip(motion.guard.names, angles)), **csp}
+        def outward(d):
+            return dict(start, right_joint1=start['right_joint1']+.4*d, right_joint2=start['right_joint2']-d)
+        # A lagging drive, or an RT point already across the clearance boundary.
+        for measured, rt in ((start, outward(.02001)), (outward(.108), outward(.109))):
+            motion.reset(1.)
+            self.assertEqual(self._frame(motion, 1, measured, measured), measured)
+            self.assertTrue(motion.takeover_lift)
+            self.assertEqual(self._frame(motion, 2, measured, rt), rt)
+            self.assertIsNone(motion.takeover_lift)
 
     def test_hand_shin_entry_and_exit(self):
         for offset, angles in [(12,self.RIGHT),(5,self.LEFT)]:

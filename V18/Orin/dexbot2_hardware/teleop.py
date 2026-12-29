@@ -662,6 +662,8 @@ class TeleopSolver:
 
 
 class TeleopCollisionGuard:
+    shin_pairs = {('xiaotui_Link', side+'_hand'): side for side in ('left', 'right')}
+
     def __init__(self, urdf, config, profile):
         self.geometry = TeleopGeometry(urdf, Path(urdf).parent / config['collision_urdf'])
         self.geometry.enable_aabb_pruning()
@@ -674,9 +676,9 @@ class TeleopCollisionGuard:
         self.profile = profile
         # Only a hand against the shin leaves the opposite arm independent.
         self.contact_arms = {
-            frozenset(('xiaotui_Link', side+'_hand')): (
-                frozenset(profile.groups[partner]), profile.groups[side+'_arm'])
-            for side,partner in (('left','right_arm'), ('right','left_arm'))
+            frozenset(pair): (frozenset(profile.groups['right_arm' if side == 'left' else 'left_arm']),
+                              profile.groups[side+'_arm'])
+            for pair, side in self.shin_pairs.items()
         }
         self.latest_clear = None
         self.reset_escape()
@@ -851,7 +853,7 @@ class TeleopCollisionGuard:
         scale = float(np.linalg.norm(allowed)/np.linalg.norm(step))
         return {n:origin[n]+d for n,d in zip(self.names,allowed)}, scale
 
-    def _contact_path(self, feedback, reference, target, preview, deadline, retreat, collision):
+    def _contact_path(self, feedback, reference, target, preview, deadline, retreat, collision, lift):
         """Constrain current contacts. Only compare samples along the path being checked."""
         from bindu_kinematics.tool_geometry import InitialSelfCollisionRecovery
         rt, requested, dt = retreat
@@ -891,6 +893,12 @@ class TeleopCollisionGuard:
         if not pending:
             return None
         reason = 'DEXBOT2_RETREAT_ONLY:' + '/'.join(next(iter(pending)))
+        if lift and pending <= self.shin_pairs.keys():
+            # Only move hands still touching in BOTH current poses. An arm
+            # that cleared while the solve ran must keep its exact RT hold.
+            reference = hold
+            target = {n: q for pair in actual & ref for n, q in lift.get(pair, {}).items()}
+            requested = target.keys()
         if not requested or dt == 0.:
             deadline.check(time.monotonic())
             return hold, 1. if not requested else 0., reason
@@ -956,7 +964,8 @@ class TeleopCollisionGuard:
         deadline.check(time.monotonic())
         return hold,0.,reason
 
-    def admit(self, feedback, reference, target, preview, deadline, *, exact=False, point_reference=None, clear=None, retreat=None):
+    def admit(self, feedback, reference, target, preview, deadline, *, exact=False, point_reference=None,
+              clear=None, retreat=None, lift=None):
         measured = self.geometry.vector(feedback)
         if clear is None:
             clear = set()
@@ -968,7 +977,7 @@ class TeleopCollisionGuard:
                 raise
             collision = exc
         if collision or (retreat is not None and self.live_pairs):
-            result = self._contact_path(feedback,reference,target,preview,deadline,retreat,collision)
+            result = self._contact_path(feedback,reference,target,preview,deadline,retreat,collision,lift)
             if result is not None:
                 return result
         if self.live_pairs is not None:
@@ -1183,6 +1192,8 @@ class Dexbot2BimanualTeleop:
         self.guard.reset_escape()
         self.last_guard_ms = None
         self.awaiting_motion = True
+        # An empty mapping awaits the first accepted hold. None stays disarmed.
+        self.takeover_lift = {} if self.body is not None and now > 0. else None
         self.session = self.session_type(session_cfg, 0, now)
         self.events = StreamProgress(self.config) if self.body is not None else None
         self.resume_sample = None
@@ -1417,6 +1428,8 @@ class Dexbot2BimanualTeleop:
             issue = self.body.input_error(frame)
             if issue:
                 raise ValueError(issue)
+            if self.takeover_lift is not None and not self.body.released(frame):
+                self.takeover_lift = None
         held = False
         if self.input_pause:
             from bindu_teleoperation.vr.mapping import headset_pose
@@ -1471,6 +1484,7 @@ class Dexbot2BimanualTeleop:
         self.body.reset()
 
     def _pause_input(self, execution, feedback, now, mono, reason):
+        self.takeover_lift = None
         sample = self.frames['left'], self.frames['right']
         if self.input_pause and (self.resume_sample is None or sample == self.resume_sample[1]):
             return
@@ -1578,6 +1592,48 @@ class Dexbot2BimanualTeleop:
                 return
         self._queue(execution, feedback, now, monotonic_now, left, right)
 
+    def _update_lift(self, hold, planned):
+        live = self.guard.live_pairs or set()
+        pairs = self.guard.shin_pairs
+        if any(pair not in pairs for _, pair in live):
+            self.takeover_lift = None
+            return
+        # Latch once, then only remove sides. Never add a later contact.
+        self.takeover_lift = {
+            pair: self.takeover_lift.get(pair, hold)
+            for pair in (pairs if planned is None else planned)
+            if ('feedback', pair) in live and ('rt', pair) in live} or None
+
+    def _lift_targets(self, feedback, previous, hold, dt):
+        cfg = self.config['collision_recovery']
+        dt = min(dt, self.profile.control_period)
+        step = cfg['max_joint_speed_rad_s'] * dt
+        targets = {}
+        if not feedback.arm_profile or not feedback.arm_profile[0]:
+            return targets
+        for pair, start in self.takeover_lift.items():
+            side = self.guard.shin_pairs[pair]
+            # Right J2 alone closes some hand/shin contact normals in the
+            # hanging posture. A small J1 component clears them together.
+            axes = {'left_joint2': 1.} if side == 'left' else {'right_joint2': -1., 'right_joint1': .4}
+            planned = {}
+            for n, ratio in axes.items():
+                lo, hi = self.arm_limits[n]
+                end = start[n] + ratio * math.radians(7.)
+                if n.endswith('2'):
+                    end = min(end, self.body.home[n]) if ratio > 0 else max(end, self.body.home[n])
+                goal = previous[n] + ratio * step
+                goal = min(hi, end, goal) if ratio > 0 else max(lo, end, goal)
+                if ((goal - hold[n]) * ratio <= 0. or
+                        abs(hold[n] - feedback.positions[n]) >= cfg['max_exit_joint_travel_rad']):
+                    break
+                planned[n] = goal
+            else:
+                targets[pair] = close_position_loop(
+                    [axes], self.arm_limits, self.arm_speed, previous, planned, hold,
+                    feedback.positions, dt, cfg['max_exit_joint_travel_rad'], arm_profile=feedback.arm_profile)
+        return targets
+
     def _consume(self, execution, feedback, now, monotonic_now, left):
         """Return whether a new solve may start in this tick."""
         events = self.events
@@ -1654,14 +1710,20 @@ class Dexbot2BimanualTeleop:
                         allowed.update(self.profile.groups[group])
             if plan:
                 allowed.update(n for n in plan if abs(self.body.axes.get(n,0.))>self.body.DEADZONE)
-        # Takeover only selects the hold target. No startup-specific collision mode.
+        # Submit the first hold unchanged before considering a bounded lift.
+        # Do not leave a stalled lift armed after the takeover window.
+        if self.takeover_lift is not None and now - self.session.selected_at >= 8.:
+            self.takeover_lift = None
         first_hold = False
+        lift = None
         if events is not None:
             if self.body.homing and not braking and not probing:
                 allowed.update(n for n in self.guard.names if target[n] != reference[n])
             if not allowed and self.awaiting_motion:
                 first_hold = True
                 target = self._csp_hold(self.guard.names,feedback)
+                if self.takeover_lift:
+                    lift = self._lift_targets(feedback, reference, target, stamp-execution.last_observed)
         # Check and submit the exact same preview before returning to ROS.
         # Only the IK solve runs outside the executor.
         with execution.checked_frame(now, pins) as preview:
@@ -1670,7 +1732,7 @@ class Dexbot2BimanualTeleop:
                 clear = set()
                 candidate, scale, reason = self._admit(
                     stamp, feedback, reference, target, preview,
-                    deadline, point_reference=point, clear=clear, exact=first_hold,
+                    deadline, point_reference=point, clear=clear, exact=first_hold, lift=lift,
                     retreat=(feedback.reference,allowed,stamp-execution.last_observed) if events is not None else None)
                 blocked = scale == 0. and bool(reason)
                 # Only a fully checked zero-step hold can stay in teleop.
@@ -1701,6 +1763,11 @@ class Dexbot2BimanualTeleop:
                 raise CollisionCheckTimeout('DEXBOT2_POSITION_CHECK_TIMEOUT')
             if execution.submit_teleop(epoch, candidate, stamp, expiry, now, checked,
                                        reuse_observation=self.simulation):
+                if self.takeover_lift is not None:
+                    if first_hold and not blocked:
+                        self._update_lift(candidate, lift)
+                    else:
+                        self.takeover_lift = None
                 if allowed:
                     self.awaiting_motion = False
                 if blocked and self.session.mode == 'follow' and self.guard.live_pairs is None:
@@ -1724,6 +1791,7 @@ class Dexbot2BimanualTeleop:
         mark('plan_skipped', self.session.stamp, reason=reason)
 
     def _checked_rest(self, execution, feedback, now, mono, left, right):
+        self.takeover_lift = None
         # If IK stalls, validate a stop using the current feedback.
         # A failed brake check is a protection event, never a retryable solve.
         if self.future is not None:
