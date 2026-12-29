@@ -9,6 +9,7 @@
   "input_frame": "dipan_link",
   "left_frame": "left_palm_center",
   "right_frame": "right_palm_center",
+  "pair_max_skew_s": 0.05,
   "input_max_age": 0.50,
   "feedback_max_age": 0.2,
   "collision_check_budget_s": 0.300,

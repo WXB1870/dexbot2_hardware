@@ -3,7 +3,6 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 import math
 import time
-from .body_controls import BodyControls
 from . import timing_trace as trace
 
 class SoemFeedbackGate:
@@ -339,7 +338,6 @@ class Dexbot2RealSession:
     ALL_CSP = (1 << 14) - 1
     REST_NS = 200_000_000
     MAX_ARM_LEAD, MAX_BODY_DRIFT = map(math.radians, (3., 3.))
-    MAX_BODY_TRACKING_ERROR = BodyControls.TRACKING_LIMIT
     MPC_ARM_LEAD = MAX_ARM_LEAD - math.radians(1.)
     HAND_LOW = (0., 0., math.radians(-15.))
     HAND_HIGH = tuple(map(math.radians, (60., 75., 15.)))
@@ -349,10 +347,8 @@ class Dexbot2RealSession:
     def __init__(self, profile, device, drive_gains, send, drop, *, right_hand_release=()):
         self.last_body_error = None
         self.teleop_drive_tracking = False
-        self._tracking_runs = {}
         self._tracked_sample = None
         self._tracked_names = set()
-        self._tracking_window_ns = round(2 * profile.control_period * 1e9)
         self.profile, self.device, self.send, self.drop = profile, device, send, drop
         self.names = tuple(profile.groups['left_arm']) + tuple(profile.groups['right_arm'])
         self.tolerances = profile.feedback_tolerances
@@ -518,34 +514,12 @@ class Dexbot2RealSession:
                 raise ValueError('DEXBOT2_RT_BODY_DRIFT:' + name)
 
     def reset_tracking(self):
-        self._tracking_runs.clear()
         self._tracked_sample = None
         self._tracked_names.clear()
 
-    def _tracking_trip(self, name, rt_ns, error, outside):
-        """One vote per joint per RT sample, shared by observation and send."""
-        if not outside:
-            self._tracking_runs.pop(name, None)
-            return False
-        previous = self._tracking_runs.get(name)
-        if previous is None:
-            self._tracking_runs[name] = (rt_ns, rt_ns, error, 0, False)
-            return False
-        first, last, magnitude, rises, tripped = previous
-        if rt_ns <= last or tripped:
-            return tripped
-        rises = rises + 1 if error > magnitude else 0
-        # Elapsed RT time, never callback count. Two consecutive increases
-        # among three over-limit samples can trip before the window expires.
-        tripped = rt_ns - first >= self._tracking_window_ns or rises >= 2
-        self._tracking_runs[name] = (first, rt_ns, error, rises, tripped)
-        return tripped
-
     def _check_lead(self, target, sample, code):
         arms, body = self.device.arm_names, self.device.waist_names
-        # One immutable RT observation can be consumed by observation, preview
-        # and write. Only the measured-to-CSP comparison is shared. Always
-        # validate the new target, including on the final write.
+        # Reuse feedback validation for this immutable sample, never target validation.
         if not all(map(math.isfinite, target.values())):
             raise ValueError(code)
         if self.teleop_drive_tracking:
@@ -560,7 +534,7 @@ class Dexbot2RealSession:
                 if names:
                     trace.mark(stage, sample.measured_at, check=code, rt_ns=sample.rt_ns,
                                names=names, target_rad=[target[n] for n in names],
-                               measured_rad=[sample.positions[n] for n in names],
+                               measured_rad=[sample.positions.get(n) for n in names],
                                csp_rad=[sample.reference.get(n) for n in names])
         for name, position in target.items():
             if not self.teleop_drive_tracking or (name not in arms and name not in body):
@@ -570,19 +544,13 @@ class Dexbot2RealSession:
                 continue
             if name in self._tracked_names:
                 continue
-            # Both groups use the same RT sample. Their boundary operators differ.
+            # Position planners limit finite lag. Missing or invalid feedback still fails.
             is_body = name in body
-            csp = sample.reference.get(name, math.nan)
-            measured = sample.positions.get(name, math.nan)
-            if not math.isfinite(csp) or not math.isfinite(measured):
-                fault = 'DEXBOT2_INVALID_BODY_FEEDBACK' if is_body else 'DEXBOT2_INVALID_DRIVE_FEEDBACK'
-            else:
-                error = abs(csp - measured)
-                outside = error >= self.MAX_BODY_TRACKING_ERROR - 1.e-12 if is_body else error > self.MAX_ARM_LEAD
-                if not self._tracking_trip(name, sample.rt_ns, error, outside):
-                    self._tracked_names.add(name)
-                    continue
-                fault = 'DEXBOT2_BODY_RT_TO_MEASURED' if is_body else 'DEXBOT2_RT_DRIVE_TRACKING_ERROR'
+            if (math.isfinite(sample.reference.get(name, math.nan)) and
+                    math.isfinite(sample.positions.get(name, math.nan))):
+                self._tracked_names.add(name)
+                continue
+            fault = 'DEXBOT2_INVALID_BODY_FEEDBACK' if is_body else 'DEXBOT2_INVALID_DRIVE_FEEDBACK'
             reason = fault + ':' + name
             if is_body:
                 self.last_body_error = reason

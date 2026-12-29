@@ -5,38 +5,6 @@ from pathlib import Path
 import socket
 import subprocess
 import time
-from dataclasses import dataclass
-
-
-@dataclass
-class ReceiptRecovery:
-    epoch: int
-    identity: tuple
-    token: float
-    last_rt: int
-    last_accepted: int
-    last_stamp: int
-    count: int = 0
-    prompt: float = 0.
-    confirmed_at: float = 0.
-
-    def observe(self, sample, now, fresh):
-        if sample.identity != self.identity or sample.rt_ns < self.last_rt:
-            return False
-        if not fresh:
-            self.count = 0
-            self.prompt = self.confirmed_at = 0.
-        if self.count < 3 and now >= self.token + .6:
-            return False
-        if sample.rt_ns == self.last_rt:
-            return True
-        if sample.status.accepted < self.last_accepted or sample.accepted_stamp_ns < self.last_stamp:
-            return False
-        if fresh and sample.status.accepted > self.last_accepted and sample.accepted_stamp_ns > self.last_stamp:
-            self.count = min(3, self.count + 1)
-        self.last_rt, self.last_accepted, self.last_stamp = sample.rt_ns, sample.status.accepted, sample.accepted_stamp_ns
-        return True
-
 
 class BasePort:
     def __init__(self, node):
@@ -48,13 +16,13 @@ class BasePort:
         self.child = self.link = None
         self.owner = None
         self.joined_epoch = None
+        self.rejoin_after = None
         self.closing = False
         self.state = {}
         self.input_stamp = None
         self.watched_until = 0.
         self.paused = False
         self.stop_state = None
-        self.recovery = None
         self.request_at = None
         self.start()
         node.create_timer(.02, self.poll)
@@ -74,7 +42,6 @@ class BasePort:
             peer.close()
 
     def disconnect(self, reason):
-        self.recovery = None
         self.closing = True
         if self.link is not None:
             self.link.close()
@@ -89,7 +56,7 @@ class BasePort:
         if self.link is None:
             return
         try:
-            if op in ('arm','stop','receipt_stop'):
+            if op in ('arm','stop'):
                 self.request_at=time.monotonic()
             self.link.send(json.dumps((op,self.owner,stamp,*velocity,self.request_at,idle_until),allow_nan=False).encode())
         except (OSError, ValueError) as exc:
@@ -104,6 +71,8 @@ class BasePort:
                         self.disconnect('驱动通道退出')
                         break
                     state = json.loads(data)
+                    if state.get('need_center') and not self.state.get('need_center'):
+                        self.node.get_logger().info('底盘输入中断，停稳后请回中摇杆，再重新推动。')
                     if state['phase'] != self.state.get('phase'):
                         label = {'ready':'已就绪','waiting':'等待新鲜反馈',
                                  'armed':'已使能','arming':'等待使能回执','neutral':'等待使能后的新输入和静止反馈',
@@ -112,7 +81,7 @@ class BasePort:
                                  'fault':'故障','standby':'确认待机','stopping':'正在停车'}
                         if (self.joined_epoch is not None and self.joined_epoch==self.node.control_epoch
                                 and state.get('rejoin_epoch')!=self.joined_epoch):
-                            label['ready']='已停稳，核对上身回执' if self.recovery else '已停用，请检查停车原因'
+                            label['ready']='已停用，请检查停车原因'
                         if state.get('last_brake',{}).get('reason')=='motion_gap':
                             label['drive_wait']='CAN 速度反馈间断，已请求停车，等待停稳和新指令'
                         if self.state.get('phase')=='drive_wait' and state['phase']=='armed':
@@ -121,7 +90,6 @@ class BasePort:
                             label['armed']='输入已恢复'
                         self.node.get_logger().info('底盘 '+label.get(state['phase'],state['phase'])+' '+state.get('fault',''))
                     if state['phase']=='fault' and self.state.get('phase')!='fault':
-                        self.recovery=None
                         self.closing=True
                     self.state = state
                     if self.request_at is not None and state['at'] >= self.request_at:
@@ -131,8 +99,9 @@ class BasePort:
                         elif state['phase']=='ready' and state['ack']>=self.request_at:
                             # A brief input expiry can relinquish CAN while V18
                             # stays active. Only its confirmed stop permits a new join.
-                            if self.recovery is None and state.get('rejoin_epoch') is not None and state['rejoin_epoch']==self.joined_epoch:
+                            if state.get('rejoin_epoch') is not None and state['rejoin_epoch']==self.joined_epoch:
                                 self.joined_epoch=None
+                                self.rejoin_after=time.time()
                             self.owner=self.request_at=None
                             self.stop_state='confirmed'
                         elif state['phase'] in ('stopping','standby'):
@@ -147,65 +116,16 @@ class BasePort:
         try:
             for _ in range(8):
                 line = self.cli.recv(128)
+                # The console only signals whole-session shutdown.
                 if line == b'shutdown':
                     self.closing=True
                     self.stop()
-                elif line.startswith(b'base ') and line[5:].isdigit() and self.recovery:
-                    r = self.recovery
-                    sent = int(line[5:]) / 1e9
-                    if r.prompt and r.prompt < sent <= time.monotonic() < sent + .5:
-                        r.confirmed_at = self.node._now()
         except BlockingIOError:
             pass
 
     @property
     def linked(self):
         return self.link is not None and 0 <= time.monotonic()-self.state.get('at',-1.) < .20
-
-    def receipt_timeout(self, sample, epoch):
-        if self.owner != epoch or self.closing or not self.linked:
-            self.stop()
-            return
-        self.input_stamp = None
-        self.stop_state = 'stopping'
-        self.send('receipt_stop')
-        self.owner = None
-        if self.link is not None:
-            self.recovery = ReceiptRecovery(epoch, sample.identity, self.request_at, sample.rt_ns,
-                                            sample.status.accepted, sample.accepted_stamp_ns)
-            self.node.get_logger().warning('底盘 上身回执超时，正在停车并等待恢复')
-
-    def check_recovery(self, epoch, sample, fresh, neutral, stamp):
-        r = self.recovery
-        if r is None:
-            return
-        now = time.monotonic()
-        if (epoch != r.epoch or self.closing or not self.linked or self.stop_state == 'unconfirmed'
-                or not r.observe(sample, now, fresh)):
-            self.recovery = None
-            self.node.get_logger().warning('底盘 恢复条件失效，需要重新接管')
-            return
-        if self.stop_state != 'confirmed' or r.count < 3:
-            return
-        if (self.state.get('receipt_stop') != r.token or self.state.get('ack') != r.token
-                or self.state.get('phase') != 'ready' or not self.state.get('still')):
-            self.recovery = None
-            self.node.get_logger().warning('底盘 停车回执或静止证据不匹配，需要重新接管')
-            return
-        if stamp is None:
-            return
-        if not neutral:
-            r.prompt = r.confirmed_at = 0.
-        elif not r.prompt:
-            r.prompt = now
-            self.node.get_logger().info('底盘 已停稳且回执正常。保持摇杆回中，输入 base 回车确认恢复')
-        elif r.confirmed_at and stamp > r.confirmed_at:
-            if 0 <= self.node._now() - r.confirmed_at < .5:
-                self.joined_epoch = None
-                self.recovery = None
-                self.node.get_logger().info('底盘 收到新的回中输入，重新核对驾驶模式')
-            else:
-                r.prompt = r.confirmed_at = 0.
 
     def pause_input(self):
         self.input_stamp=None
@@ -240,20 +160,22 @@ class BasePort:
         self.paused=True
 
     def submit(self, stamp, velocity, epoch, idle_until=0., *, body_only=False):
-        if self.closing or self.recovery is not None:
+        if self.closing:
             return
         if velocity is None:
             self.pause_input()
             return
         if self.owner is None:
-            # Join once on a valid centred operator sample. A confirmed
-            # brief input gap is the only same-epoch rejoin.
+            # Never use a neutral queued before the driver confirmed standby.
+            if getattr(self,'rejoin_after',None) is not None and stamp <= self.rejoin_after:
+                return
             if (epoch is None or self.joined_epoch == epoch
                     or self.stop_state not in (None, 'confirmed')
                     or any(velocity) or body_only or not time.monotonic() < idle_until
                     or not self.linked or self.state.get('phase') != 'ready'
                     or not self.state.get('still')):
                 return
+            self.rejoin_after = None
             self.stop_state = None
             self.owner = self.joined_epoch = epoch
             self.send('arm', stamp)
@@ -266,7 +188,6 @@ class BasePort:
                       idle_until if eligible else 0.)
 
     def stop(self):
-        self.recovery = None
         self.input_stamp=None
         if self.owner is not None:
             self.stop_state='stopping'

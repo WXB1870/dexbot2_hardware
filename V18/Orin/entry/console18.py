@@ -179,12 +179,12 @@ def main(entry):
             os.environ['V18_ROOT']=str(entry.parent)
             return supervise(entry)
 
-def request_base(message):
+def request_shutdown():
     import socket
     try:
         with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as sock:
             sock.setblocking(False)
-            sock.sendto(message,
+            sock.sendto(b'shutdown',
                         os.environ['V18_OPERATOR'])
     except OSError as exc:
         say('未能提交底盘请求，请核对 V18 状态 '+str(exc))
@@ -277,9 +277,7 @@ def supervise(entry):
             if needs_release:
                 if line=='r' and pending is None and owned():
                     pending=spawn('等待释放')
-                elif line=='base' and owned():
-                    request_base(f'base {time.monotonic_ns()}'.encode())
-                else:say('底盘随整机接管，B 总停，q 退出。仅在提示后输入 base 恢复底盘。')
+                else:say('底盘随整机接管，B 总停，q 退出。超时释放后请等 2/3 提示。')
                 continue
             if line!='':
                 say(prompt)
@@ -312,7 +310,7 @@ def supervise(entry):
             return 1
         return 0
     finally:
-        request_base(b'shutdown')
+        request_shutdown()
         release='无需释放'
         try:
             if pending is not None:

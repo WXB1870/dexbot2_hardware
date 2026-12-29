@@ -1175,6 +1175,7 @@ class Dexbot2BimanualTeleop:
         self.reset()
 
     def reset(self, now=0.):
+        self.retry_motion = False
         if self.body is not None:
             self.body.reset()
         # Only the fixed-base V18 controller uses edge-confirmed engagement.
@@ -1188,7 +1189,6 @@ class Dexbot2BimanualTeleop:
         self.recapture_mask = 0
         self.input_pause = None
         self.rejected_seq = -1
-        self.qp_until = None
         self.grip_holds = {}
         self.release_brakes = {}
         self.status = {}
@@ -1398,16 +1398,9 @@ class Dexbot2BimanualTeleop:
         e = self.events
         unread, e.unread = e.unread, False
         parking = self.body.homing or self.body.suppress
-        recovering = self.resume_sample is not None or self.qp_until is not None
+        recovering = self.resume_sample is not None
         if self.collision_latched or (parking and (self.input_pause or recovering)):
             return 'stop', None
-        # A solver pause can leave a valid, already accepted stick pair.
-        # Never forward a tracking loss, masked home action or duplicate frame.
-        if (not parking and (self.input_pause == 'DEXBOT2_TELEOP_QP_NONFINITE'
-                            or (not self.input_pause and self.qp_until is not None))):
-            if unread and e.pair == (self.frames.get('left'), self.frames.get('right')):
-                return 'arm_pause', self.body.operator_input(*e.pair)
-            return 'arm_pause', None
         if self.input_pause or recovering:
             return ('pause' if recovering else 'regrip'), None
         # A inhibits driving, but does not surrender the active session.
@@ -1486,8 +1479,6 @@ class Dexbot2BimanualTeleop:
         # Compare the last accepted controls with the next valid pair in
         # _accept_pair, then recapture the robot pose before following.
         recoverable = code in self._INPUT_GAP and sample[0].seq > self.session.seq
-        if code == 'DEXBOT2_TELEOP_QP_NONFINITE':
-            recoverable = sample == self.events.pair
         if self.input_pause:
             # The same checked hold remains in force. Rejected packets never
             # refresh the source deadline or cause another hold submission.
@@ -1563,10 +1554,17 @@ class Dexbot2BimanualTeleop:
         if released:
             self._release(execution, feedback, left, right, released, now, monotonic_now)
             return
-        if not self.session.active_mask:
-            self.qp_until = None
-        elif self.qp_until is not None and monotonic_now >= self.qp_until:
-            raise ValueError('DEXBOT2_TELEOP_QP_UNAVAILABLE')
+        # A stalled worker cannot renew a moving target. When the existing
+        # motion is nearing expiry, admit a NEW checked stop from fresh input.
+        # Never extend the lifetime of old input or stale feedback.
+        if events is not None and execution.engine is not None:
+            active = execution.engine.active
+            deadline = active.stamp + active.valid_for if active else execution.started_at + execution.teleop_source_gap
+            if (now + self.profile.max_tick_gap >= deadline and now < deadline
+                    and max(left.stamp,right.stamp) > execution.last_observed
+                    and self._pair_expiry(left,right) > deadline):
+                self._checked_rest(execution, feedback, now, monotonic_now, left, right)
+                return
         if self.posture is None:
             self.posture = {**execution.reference, **self.posture_reference}
         if self.future is not None:
@@ -1595,23 +1593,17 @@ class Dexbot2BimanualTeleop:
             return True
         try:
             (values, poses, diagnostic, limited), begin_ns, end_ns = future.result()
-        except ValueError as exc:
-            # Only the solver's explicit numerical rejection can use
-            # the checked hold. Idle FK is not proof of QP recovery.
-            if (events is None or requested is None or
-                    str(exc) != 'DEXBOT2_TELEOP_QP_NONFINITE'):
+        except (TimeoutError, np.linalg.LinAlgError, ValueError) as exc:
+            if events is None or (isinstance(exc, ValueError) and not isinstance(exc, np.linalg.LinAlgError)
+                                  and str(exc) != 'DEXBOT2_TELEOP_QP_NONFINITE'):
                 raise
-            # Do not give an uninterrupted run of numerical failures
-            # additional lifetime just because new hand poses arrived.
-            if self.qp_until is None:
-                self.qp_until = events.input_until
-            self._pause_input(execution, feedback, now, monotonic_now, str(exc))
-            return False
-        probing = self.qp_until is not None and requested is not None
+            self._miss(str(exc) or 'DEXBOT2_TELEOP_QP_TIMEOUT')
+            return True
+        probing = self.retry_motion and self.session.mode == 'follow'
+        self.retry_motion = False
         mark("qp_collected", stamp, worker_begin_ns=begin_ns, worker_end_ns=end_ns)
         target = dict(zip(self.arm_names, map(float, values), strict=True))
         if probing:
-            self.qp_until = None
             # The first successful solve only demonstrates recovery.
             # Rebase to the current pose without replaying the probe.
             for n in self.arm_names:
@@ -1652,54 +1644,65 @@ class Dexbot2BimanualTeleop:
         target, direct = self.position_target(execution, feedback, reference, target, stamp, plan)
         deadline = self._path_deadline(now, monotonic_now, expiry, feedback, braking or direct)
         pins = self.guard.names if events is not None and self.awaiting_motion and not self.body.homing else direct
+        point = feedback.reference if pins else None
+        allowed = set()
+        if events is not None and not self.body.homing and not braking and not probing:
+            if requested is not None:
+                for i, group in enumerate(('left_arm','right_arm')):
+                    if (self.session.active_mask & (1<<i) and self.session.anchors[i] is not None
+                            and not np.array_equal(self.session.raw_input[i],self.session.anchors[i])):
+                        allowed.update(self.profile.groups[group])
+            if plan:
+                allowed.update(n for n in plan if abs(self.body.axes.get(n,0.))>self.body.DEADZONE)
+        # Takeover only selects the hold target. No startup-specific collision mode.
+        first_hold = False
+        if events is not None:
+            if self.body.homing and not braking and not probing:
+                allowed.update(n for n in self.guard.names if target[n] != reference[n])
+            if not allowed and self.awaiting_motion:
+                first_hold = True
+                target = self._csp_hold(self.guard.names,feedback)
+        # Check and submit the exact same preview before returning to ROS.
+        # Only the IK solve runs outside the executor.
         with execution.checked_frame(now, pins) as preview:
-            point = feedback.reference if pins else None
-            clear = set()  # only for this fixed feedback and preview
-            allowed = set()
-            if events is not None and not self.body.homing and not braking and not probing:
-                if requested is not None:
-                    for i, group in enumerate(('left_arm','right_arm')):
-                        if (self.session.active_mask & (1<<i) and self.session.anchors[i] is not None
-                                and not np.array_equal(self.session.raw_input[i],self.session.anchors[i])):
-                            allowed.update(self.profile.groups[group])
-                if plan:
-                    allowed.update(n for n in plan if abs(self.body.axes.get(n,0.))>self.body.DEADZONE)
-            # Takeover only selects the hold target. No startup-specific collision mode.
-            first_hold = False
-            if events is not None:
-                if self.body.homing and not braking and not probing:
-                    allowed.update(n for n in self.guard.names if target[n] != reference[n])
-                if allowed:
-                    self.awaiting_motion = False
-                elif self.awaiting_motion:
-                    first_hold = True
-                    target = self._csp_hold(self.guard.names,feedback)
-            candidate, scale, reason = self._admit(
-                stamp, feedback, reference, target, preview,
-                deadline, point_reference=point, clear=clear, exact=first_hold,
-                retreat=(feedback.reference,allowed,stamp-execution.last_observed) if events is not None else None)
-            blocked = scale == 0. and bool(reason)
-            # Only a fully checked zero-step hold can stay in teleop.
-            # Never turn a failed path or a homing move into a free retry.
-            if candidate is None:
-                raise TeleopPathBlocked('DEXBOT2_TELEOP_COLLISION_BLOCKED:' + reason)
-            if blocked and self.body is not None and self.body.homing:
-                raise HomeBlocked('DEXBOT2_HOME_BLOCKED:' + reason)
-            if blocked and self.guard.live_pairs is None and self.session.active_mask == 3 and not braking and not plan and events is not None:
-                candidate = self._free_partner(
-                    feedback, reference, target, preview, deadline,
-                    point, candidate, clear, stamp-execution.last_observed)
+            prior = self.guard.live_pairs, self.guard.latest_clear
+            try:
+                clear = set()
+                candidate, scale, reason = self._admit(
+                    stamp, feedback, reference, target, preview,
+                    deadline, point_reference=point, clear=clear, exact=first_hold,
+                    retreat=(feedback.reference,allowed,stamp-execution.last_observed) if events is not None else None)
+                blocked = scale == 0. and bool(reason)
+                # Only a fully checked zero-step hold can stay in teleop.
+                # Never turn a failed path or a homing move into a free retry.
+                if candidate is None:
+                    raise TeleopPathBlocked('DEXBOT2_TELEOP_COLLISION_BLOCKED:' + reason)
+                if blocked and self.body is not None and self.body.homing:
+                    raise HomeBlocked('DEXBOT2_HOME_BLOCKED:' + reason)
+                if blocked and self.guard.live_pairs is None and self.session.active_mask == 3 and not braking and not plan and events is not None:
+                    candidate = self._free_partner(
+                        feedback, reference, target, preview, deadline,
+                        point, candidate, clear, stamp-execution.last_observed)
+            except (TimeoutError, ValueError) as exc:
+                self.guard.live_pairs, self.guard.latest_clear = prior
+                if events is None or (isinstance(exc, ValueError) and str(exc) != 'NO_FEASIBLE_CONTINUATION'):
+                    raise
+                self._miss('DEXBOT2_COLLISION_CHECK_TIMEOUT' if isinstance(exc, TimeoutError) else str(exc))
+                return True
             mark("submit_begin", stamp)
             checked = time.monotonic()
             if events is not None:
                 events.check(checked)
                 if now + (checked - monotonic_now) >= expiry:
-                    mark("qp_skip_expired", stamp, seq=left.seq)
+                    self.guard.live_pairs, self.guard.latest_clear = prior
+                    mark("qp_skip_expired", stamp, seq=self.session.seq)
                     return False
-            elif direct and checked >= deadline:
+            elif pins and checked >= deadline:
                 raise CollisionCheckTimeout('DEXBOT2_POSITION_CHECK_TIMEOUT')
             if execution.submit_teleop(epoch, candidate, stamp, expiry, now, checked,
                                        reuse_observation=self.simulation):
+                if allowed:
+                    self.awaiting_motion = False
                 if blocked and self.session.mode == 'follow' and self.guard.live_pairs is None:
                     # FK is from the held arm reference. Rebase only arms
                     # that actually tried to advance, preserving the partner.
@@ -1712,7 +1715,33 @@ class Dexbot2BimanualTeleop:
                     self.body.commit_stick(monotonic_now, dt, plan, reference, candidate)
                 mark("submit_return", stamp)
                 self._report(diagnostic, limited, scale, reason, now if self.simulation else stamp)
+            else:
+                self.guard.live_pairs, self.guard.latest_clear = prior
         return True
+
+    def _miss(self, reason):
+        self.status = dict(motion_limited=True, reason=reason)
+        mark('plan_skipped', self.session.stamp, reason=reason)
+
+    def _checked_rest(self, execution, feedback, now, mono, left, right):
+        # If IK stalls, validate a stop using the current feedback.
+        # A failed brake check is a protection event, never a retryable solve.
+        if self.future is not None:
+            self.future.cancel()
+            self.future = None
+        stamp = max(left.stamp, right.stamp)
+        target = self._csp_hold(self.guard.names, feedback)
+        with execution.checked_frame(now, self.guard.names, release=True) as preview:
+            candidate, _, reason = self._admit(stamp, feedback, execution.reference,
+                target, preview, self.events, exact=True, retreat=(feedback.reference, (), 0.))
+            checked = time.monotonic()
+            self.events.check(checked)
+            if candidate != target or not execution.submit_teleop(execution.active_epoch, candidate,
+                    stamp, self._pair_expiry(left,right), now, checked):
+                raise TeleopPathBlocked('DEXBOT2_RELEASE_COLLISION_BLOCKED:' + reason)
+        self.body.reset_ramp()
+        self.retry_motion = True
+        self._miss('DEXBOT2_PLANNER_HOLD')
 
     def _queue(self, execution, feedback, now, monotonic_now, left, right):
         events = self.events
@@ -1734,8 +1763,6 @@ class Dexbot2BimanualTeleop:
                             self.session.raw_input[i], anchor):
                         self.recapture_mask &= ~(1 << i)
             solve_mask = self.session.active_mask & ~self.recapture_mask
-            if self.qp_until is not None:
-                solve_mask = self.session.active_mask
             requested_target = self.session.target if solve_mask else None
             self.request = (self.session.identity, self.session.grasp_generation, execution.active_epoch,
                             reference, stamp, (left, right), requested_target)

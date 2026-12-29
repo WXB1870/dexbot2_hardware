@@ -3,15 +3,22 @@ import json
 import math
 import sys
 import unittest
+from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import Mock, patch
 from types import SimpleNamespace as NS
 
+from bindu_teleoperation.independent_session import IndependentArmsSession
 from dexbot2_hardware.device import Dexbot2RealSession, Dexbot2RtObserver, receipt_state
+from dexbot2_hardware.teleop import Dexbot2BimanualTeleop, StreamProgress, TeleopPathBlocked
 from dexbot2_hardware.whole_body import BasePort
 from dexbot2_hardware.body_controls import BodyControls
 from dexbot2_hardware.position_loop import close_position_loop
 from dexbot2_hardware import timing_trace
-from base_io import Drive
+from base_io import Drive, V18Driver, CAN_MODE
+from v18_tracer import TracerConfig
+
+ORIN = Path(__file__).resolve().parents[1] / 'Orin'
 
 # Import production control methods without a ROS node or the native planner.
 with patch.dict(sys.modules, {**{n: Mock() for n in (
@@ -21,6 +28,69 @@ with patch.dict(sys.modules, {**{n: Mock() for n in (
         'bindu_execution.interpolation')},
         'rclpy.node': NS(Node=object), 'bindu_execution.executor': NS(StreamingExecutor=object, Rejected=ValueError)}):
     from dexbot2_hardware.outlet import Dexbot2Real
+
+
+class TeleopInput(unittest.TestCase):
+    def test_pair_skew_and_earlier_deadline(self):
+        cfg = json.loads((ORIN/'config/teleop_dexbot2_bimanual.json').read_text())
+        session = IndependentArmsSession(cfg, 0, 0.)
+        events = StreamProgress(cfg)
+        origin = 1798534769.
+        def frame(side, seq, offset):
+            return NS(stamp=origin+offset, source_id='vr', side=side, seq=seq,
+                      valid=True, pose=(1.,0.,0.,0., 0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.),
+                      grip=0., trigger=0., clutch_seq=0, init=False, stop=False)
+        self.assertTrue(events._observe_pair(frame('left',1,0.), frame('right',1,.05),
+                                             origin+.05, 1., session.ingest))
+        self.assertAlmostEqual(events.input_until, 1.45, places=6)
+        until = events.input_until
+        with self.assertRaisesRegex(ValueError, 'VR_PAIR_SKEW'):
+            events._observe_pair(frame('left',2,.1), frame('right',2,.151),
+                                 origin+.151, 1.1, session.ingest)
+        self.assertEqual((events.input_until, session.seq), (until, 1))
+
+    def test_planner_hold_needs_checked_path_and_live_feedback(self):
+        source = Dexbot2BimanualTeleop.__new__(Dexbot2BimanualTeleop)
+        source.config = dict(input_max_age=.5, feedback_max_age=.2)
+        source.events = StreamProgress(source.config)
+        source.simulation, source.future = False, None
+        source.hold_limits = {'a':(-1.,1.)}
+        source.body, source.session = Mock(), NS(stamp=10.)
+        source.guard = Mock(names=('a',))
+        fb = NS(positions={'a':.09}, reference={'a':.1})
+        execution = Mock(reference={'a':.3}, active_epoch=7)
+        execution.checked_frame.side_effect = lambda *a, **kw: nullcontext(None)
+        args = (execution, fb, 10.1, 1., NS(stamp=10.), NS(stamp=10.05))
+        source.guard.admit.return_value = (None, 0., 'blocked')
+        with self.assertRaises(TeleopPathBlocked):
+            source._checked_rest(*args)
+        source.guard.admit.return_value = (fb.reference, 1., '')
+        source.events.feedback_until = 0.
+        with self.assertRaisesRegex(ValueError, 'OBSERVATION_LOST'):
+            source._checked_rest(*args)
+        execution.submit_teleop.assert_not_called()
+        source.events.feedback_until = math.inf
+        source._checked_rest(*args)
+        self.assertEqual(execution.submit_teleop.call_args.args[:4], (7, fb.reference, 10.05, 10.5))
+        self.assertTrue(source.retry_motion)
+
+    def test_missed_solve_cannot_replay_command_or_hide_bad_data(self):
+        source = Dexbot2BimanualTeleop.__new__(Dexbot2BimanualTeleop)
+        source.config = dict(input_max_age=.5, feedback_max_age=.2)
+        source.events = StreamProgress(source.config)
+        source.session = NS(identity=1, grasp_generation=2, stamp=10.)
+        left = NS(stamp=10.)
+        source.request = (1, 2, 7, {}, 10., (left,left), {})
+        execution = Mock(active_epoch=7)
+        source.future = Mock()
+        source.future.result.side_effect = ValueError('DEXBOT2_TELEOP_QP_NONFINITE')
+        self.assertTrue(source._consume(execution, None, 10.1, 1., left))
+        self.assertTrue(source.status['motion_limited'])
+        source.future = Mock()
+        source.future.result.side_effect = ValueError('DEXBOT2_CONTACT_DATA_INVALID')
+        with self.assertRaisesRegex(ValueError, 'CONTACT_DATA_INVALID'):
+            source._consume(execution, None, 10.1, 1., left)
+        execution.submit_teleop.assert_not_called()
 
 
 class Receipts(unittest.TestCase):
@@ -81,35 +151,32 @@ class Tracking(unittest.TestCase):
     def test_share_only_observation_and_log_once(self):
         s = self.session
         f = self.frame(1, 3., 5.)
-        with patch.object(s,'_tracking_trip',wraps=s._tracking_trip) as vote, \
-                patch.object(timing_trace,'_enabled',True), patch.object(timing_trace,'mark') as mark:
+        with patch.object(timing_trace,'_enabled',True), patch.object(timing_trace,'mark') as mark:
             for i in range(10):
                 s.check_target({'a':i*.001}, f)
-            self.assertEqual((vote.call_count, mark.call_count), (1,1))
+            self.assertEqual(mark.call_count,1)
             with self.assertRaises(ValueError):
                 s.check_target({'a':math.nan}, f)
             s.check_target({'a':0.,'b':0.}, f)
-            self.assertEqual((vote.call_count,mark.call_count), (2,2))
-            self.assertEqual(set(s._tracking_runs), {'b'})
+            self.assertEqual(mark.call_count,2)
             s.reset_tracking()
             s.check_target({'a':0.}, f)
-            self.assertEqual(vote.call_count,3)
+            self.assertEqual(mark.call_count,3)
         s.teleop_drive_tracking = False
         with self.assertRaisesRegex(ValueError, 'TARGET_LEAD'):
             s.check_target({'a':1.}, f)
 
-    def test_tracking_window_reset_and_rises(self):
+    def test_finite_lag_only_in_teleop_and_invalid_feedback_still_fails(self):
         s = self.session
-        for ms, a in [(1,4.),(30,4.),(40,3.),(50,4.),(60,4.1)]:
-            s.check_target({'a':0.}, self.frame(ms,a))
-        f = self.frame(70,4.2)
-        for _ in range(2):
-            with self.assertRaisesRegex(ValueError, 'DRIVE_TRACKING_ERROR:a'):
-                s.check_target({'a':0.}, f)
-        for ms in (80,119):
-            s.check_target({'b':0.}, self.frame(ms,body=5.))
-        with self.assertRaisesRegex(ValueError, 'BODY_RT_TO_MEASURED:b'):
-            s.check_target({'b':0.}, self.frame(120,body=5.))
+        for ms, a, b in [(1,3.01,5.),(20,3.1,5.1),(40,3.2,5.2),(200,4.,6.)]:
+            f = self.frame(ms,a,b)
+            s.check_target(f.reference, f)
+        with self.assertRaisesRegex(ValueError, 'INVALID_DRIVE_FEEDBACK:a'):
+            s.check_target({'a':0.}, self.frame(210,math.nan))
+        f = self.frame(220)
+        f.positions['b'] = math.inf
+        with self.assertRaisesRegex(ValueError, 'INVALID_BODY_FEEDBACK:b'):
+            s.check_target({'b':0.}, f)
 
 
 class Velocity(unittest.TestCase):
@@ -172,7 +239,7 @@ class PositionBudget(unittest.TestCase):
             self.step(0,1,0,0,1,0)
 
 
-class BaseRecovery(unittest.TestCase):
+class ManualControls(unittest.TestCase):
     def setUp(self):
         self.now = 100.
         clock = patch('time.monotonic', lambda: self.now)
@@ -180,151 +247,168 @@ class BaseRecovery(unittest.TestCase):
         self.addCleanup(clock.stop)
         self.out = o = Dexbot2Real.__new__(Dexbot2Real)
         self.port = p = BasePort.__new__(BasePort)
-        self.drive = d = Drive.__new__(Drive)
         self.ops = []
-        self.ctl, self.reply = [], []
-        def receive(q):
-            if not q:
-                raise BlockingIOError()
-            return q.pop(0)
-        def send(payload):
-            args = json.loads(payload)
-            self.ops.append(args)
-            if args[0].endswith('stop'):
-                d.packet(*args)
-        d.d = NS(rest_state=None, armed=True, fault=None, request_stop=Mock(), now=lambda:self.now,
-                 profile=NS(stop_timeout=3.))
-        d.phase, d.epoch, d.closing, d.reason = 'armed', 7, False, ''
-        d.clock, d.idle_until = lambda:self.now, 100.15
-        p.link = NS(send=send, recv=lambda _:receive(self.reply))
-        p.cli = NS(recv=lambda _:receive(self.ctl))
+        p.link = NS(send=lambda msg:self.ops.append(json.loads(msg)), recv=Mock(side_effect=BlockingIOError))
+        p.cli = NS(recv=Mock(side_effect=BlockingIOError))
         p.node, p.owner, p.joined_epoch, p.paused = o, 7, 7, False
-        p.stop_state = p.recovery = None
+        p.stop_state = p.rejoin_after = None
         p.closing, p.request_at = False, 99.
         p.state = dict(phase='armed', at=self.now)
         o.teleop_base, o.control_epoch, o.last_receipt_state = p, 7, 'ok'
         o.get_clock = lambda:NS(now=lambda:NS(nanoseconds=round(self.now*1e9)))
-        o.get_logger, o._now, o._event_active = Mock(), lambda:self.now, lambda:True
+        o.get_logger, o._event_active = Mock(), lambda:True
         o.rt_ack_timeout, o.release_after_stop = .1, False
-        o.real_session = NS(identity=(1,2), grippers=None, drive_gains=(300,)*14, ALL_CSP=16383, CSP=2)
+        o.real_session = NS(identity=(1,2), grippers=None)
         o.engine = NS(lease_id=1, epoch=7, stopping=False)
-        self.s = s = NS(identity=(1,2), rt_ns=10, source_stamp_ns=99990000000, csp_mask=16383,
-                        accepted_stamp_ns=99787000000, positions={'x':0}, drive_csp_kp=(300,)*14,
-                        status=NS(state=3, arm_mode=2, error=0, accepted=605, upstream_sample=606, write_enable=True))
+        self.s = s = NS(identity=(1,2), rt_ns=10, source_stamp_ns=99990000000, measured={},
+                        accepted_stamp_ns=99787000000, positions={'x':0},
+                        status=NS(state=3, error=0, accepted=605, upstream_sample=606, write_enable=True))
         o.observer = NS(sample=s, latest=lambda mono:s)
         f = NS(stick=(0.,0.), buttons=0)
-        o.teleop = NS(body=BodyControls, events=NS(input_until=102., feedback_until=102., pair=(f,f)))
-        self.command()
+        o.teleop = NS(body=BodyControls, events=NS(input_until=100.5, feedback_until=100.19, pair=(f,f)))
 
     def command(self, x=0., stamp=None):
-        self.out.teleop.take_controls = lambda: ('active',(self.now if stamp is None else stamp,(x,0.),None))
+        cmd = (self.now if stamp is None else stamp, (x,0.), (.3,.4))
+        self.out.teleop.take_controls = lambda: ('active',cmd)
         self.out._commit_controls(self.now)
 
-    def ready(self, mismatched=False):
-        self.now += .05
-        self.reply.append(json.dumps(dict(phase='ready', at=self.now, still=True, ack=self.drive.ack,
-                                          receipt_stop=0 if mismatched else self.drive.receipt_stop)).encode())
-        self.port.poll()
+    def test_ack_lag_does_not_stop_drive_or_freeze_hand(self):
+        hands = self.out.real_session.grippers = Mock()
+        for age in (99,100,101,199,200,213):
+            self.s.accepted_stamp_ns = round(self.now*1e9)-age*1000000
+            self.command(.5)
+        self.assertEqual([x[0] for x in self.ops], ['frame']*6)
+        self.assertEqual(self.out.last_receipt_state,'expired')
+        hands.cancel.assert_not_called()
+        self.assertEqual(hands.observe.call_count,6)
+        self.assertTrue(all(call.args[-1] is False for call in hands.observe.call_args_list))
+        with self.assertRaisesRegex(ValueError,'RT_ACCEPTANCE_LOST'):
+            self.out._require_rt_ack(self.s, self.now)
 
-    def fresh(self, x=0.):
-        self.now += .01
-        self.s.rt_ns += 1
-        self.s.status.accepted += 1
-        self.s.accepted_stamp_ns = round((self.now-.005)*1e9)
-        self.command(x)
+    def test_fresh_feedback_deadline_still_ends_control(self):
+        self.command(.5)
+        self.now = self.out.teleop.events.feedback_until
+        self.command(.5)
+        self.assertEqual([x[0] for x in self.ops], ['frame','stop'])
+        self.assertEqual(self.out.last_control_exit['reason'],'feedback_expired')
 
-    def confirm(self):
-        self.now += .01
-        self.ctl.append(f'base {round(self.now*1e9)}'.encode())
-        self.port.poll()
-
-    def test_one_shot_rejoin(self):
-        self.assertEqual(self.drive.phase,'stopping')
-        self.assertEqual(self.out.last_control_exit['reason'],'ack_expired')
-        self.ready()
-        self.fresh()
-        for _ in range(5):
-            self.command()
-        self.assertEqual(self.port.recovery.count,1)
-        self.confirm()  # early confirmation cannot arm
-        self.fresh()
-        self.fresh()
-        self.assertEqual(len(self.ops),1)
-        self.confirm()
-        self.command(stamp=self.now-.01)  # queued neutral
-        self.assertEqual(len(self.ops),1)
-        self.fresh(.5)  # a deflected stick revokes the confirmation
-        self.fresh()
-        self.confirm()
-        self.fresh()
-        self.assertEqual([x[0] for x in self.ops], ['receipt_stop','arm','frame'])
-        self.assertTrue(all(x[3:5]==[0.,0.] for x in self.ops))
-
-    def test_fault_during_stop(self):
+    def test_first_fault_record_survives_repeated_calls(self):
         self.s.status.error=7
-        self.command()
-        self.s.status.error=0
-        self.ready()
-        for _ in range(4): self.fresh()
-        self.confirm()
-        self.fresh()
-        self.assertIsNone(self.port.recovery)
-        self.assertEqual(len(self.ops),1)
-
-    def test_first_bad_frame_is_preserved_until_recovery(self):
-        self.s.status.error = 7
         self.out.teleop.last_guard_ms = 24.
         self.command()
         first = self.out.last_control_exit
-        self.assertEqual(first['reason'], 'ack_invalid')
+        self.assertEqual(first['reason'], 'rt_session_invalid')
         self.assertEqual(first['last_guard_ms'], 24.)
         self.now += .01
         self.command()
         self.assertIs(self.out.last_control_exit, first)
-        self.s.status.error = 0
-        self.fresh()
-        self.s.status.error = 7
+        self.assertEqual([x[0] for x in self.ops], ['stop'])
+
+    def test_write_disabled_or_wrong_session(self):
+        self.s.status.write_enable = False
         self.command()
-        self.assertGreater(self.out.last_control_exit['wall_at_ns'], first['wall_at_ns'])
-
-    def test_wrong_token(self):
-        self.ready(mismatched=True)
-        for _ in range(4): self.fresh()
-        self.assertIsNone(self.port.recovery)
-        self.assertEqual(len(self.ops),1)
-
-    def test_timeout_cannot_renew(self):
-        self.ready()
-        self.now=100.61
-        self.port.state['at']=self.now
+        self.s.status.write_enable = True
+        self.s.identity = (1,3)
         self.command()
-        self.assertIsNone(self.port.recovery)
-        self.assertEqual(len(self.ops),1)
+        self.assertIsNone(self.out.control_epoch)
+        self.assertEqual([x[0] for x in self.ops], ['stop'])
 
-    def test_receipts_before_stop_confirmation(self):
-        for _ in range(4): self.fresh()
-        self.confirm()
-        self.ready()
-        self.fresh()
-        self.assertEqual(len(self.ops),1)
-        self.confirm()
-        self.fresh()
-        self.assertEqual([x[0] for x in self.ops], ['receipt_stop','arm','frame'])
+    def test_rejoin_requires_confirmed_stop_and_new_neutral(self):
+        p = self.port
+        p.owner, p.stop_state = None, 'stopping'
+        self.command()
+        state = dict(phase='ready', at=self.now, still=True, ack=p.request_at, rejoin_epoch=7)
+        p.link.recv.side_effect = [json.dumps(state).encode(), BlockingIOError()]
+        with patch('time.time', return_value=self.now):
+            p.poll()
+        self.command()  # neutral queued before the confirmation
+        self.now += .01
+        self.command(.5)
+        self.assertFalse(self.ops)
+        self.command()
+        self.assertEqual([x[0] for x in self.ops], ['arm','frame'])
+        self.assertTrue(all(x[3:5]==[0.,0.] for x in self.ops))
 
-    def test_late_is_not_a_stop_for_current_owner(self):
-        self.port.recovery = self.port.stop_state = None
-        self.port.owner = self.port.joined_epoch = 7
-        self.ops.clear()
-        for age in (99,100,101,199):
-            self.s.accepted_stamp_ns=round(self.now*1e9)-age*1000000
-            self.command(.5)
-        self.assertEqual([x[0] for x in self.ops], ['frame']*4)
-
-    def test_shutdown_after_confirmation(self):
-        self.ready()
-        for _ in range(3): self.fresh()
-        self.confirm()
-        self.ctl.append(b'shutdown')
+    def test_worker_link_expiry(self):
+        self.now += .201
+        self.port.link.close = Mock()
         self.port.poll()
-        self.fresh()
-        self.assertEqual(len(self.ops),1)
+        self.assertIsNone(self.port.link)
+        self.assertEqual(self.port.stop_state, 'unconfirmed')
+
+
+class Chassis(unittest.TestCase):
+    def setUp(self):
+        self.now = 100.
+        path = ORIN/'entry/base18/tracer_v102.json'
+        cfg = TracerConfig.load(path)
+        profile = cfg.load_profile(path)
+        # The CAN worker's separate Bindu exposes this property. The archived
+        # arm package computes the same predicate only inside Profile.load().
+        base_only = not profile.groups and set(profile.capabilities) == {'base_velocity'}
+        with patch.object(type(profile), 'base_only', base_only, create=True):
+            self.driver = d = V18Driver(cfg, profile, Mock(), lambda:self.now, steady=lambda:self.now)
+        d.armed, d.request_stop = True, Mock()
+        d.motion = self.now, self.now, (0.,0.)
+        d.system = self.now, self.now, (0,CAN_MODE,24.,0)
+        self.drive = port = Drive(d, clock=lambda:self.now)
+        port.phase, port.epoch = 'armed', 7
+        port.last = port.received = self.now
+        port.idle_until = self.now+.5
+
+    def test_can_feedback_deadlines_are_independent(self):
+        d = self.driver
+        d.motion = 99.959,99.959,(0.,0.)
+        d.system = 99.799,99.799,(0,CAN_MODE,24.,0)
+        self.assertTrue(d.check_can(self.now,self.now))
+        self.assertFalse(d.check_can(100.06,100.06))
+        with self.assertRaisesRegex(RuntimeError, 'SYSTEM_UNAVAILABLE_OR_STALE'):
+            d.check_can(100.25,100.25)
+
+    def test_gap_requires_fresh_neutral_before_direction(self):
+        p = self.drive
+        self.now += .31
+        self.driver.motion = self.now, self.now, (0.,0.)
+        p.packet('frame',7,self.now,.6,0.,idle_until=100.49)
+        self.assertTrue(p.need_center)
+        self.assertEqual(p.target, (0.,0.))
+        self.now += .01
+        p.packet('frame',7,self.now,0.,0.,idle_until=100.49)
+        self.assertFalse(p.need_center)
+        self.assertEqual(p.phase, 'armed')
+        self.now += .01
+        p.packet('frame',7,self.now,.6,0.,idle_until=100.49)
+        self.assertGreater(p.target[0],0.)
+
+    def test_velocity_gap_brakes_until_new_stationary_sample(self):
+        p, d = self.drive, self.driver
+        d._poll, d.transmit = Mock(), Mock()
+        p.drive_input = True
+        p.target = p.speed = (.1,0.)
+        self.now += .11
+        p.tick()
+        self.assertEqual((p.phase,p.speed,p.need_center), ('drive_wait',(0.,0.),True))
+        self.assertIsNotNone(p.rest_after)
+        d.request_stop.assert_called_once()
+        self.now += .02
+        d.motion = self.now, self.now, (0.,0.)
+        p.tick()
+        self.assertIsNone(p.rest_after)
+        self.assertEqual(p.brake_record['confirmed_ms'], 20.)
+        self.assertEqual(p.phase, 'drive_wait')
+
+    def test_shorter_shared_deadline_while_paused(self):
+        p = self.drive
+        p.phase, p.idle_until = 'input_wait', 100.25
+        self.now += .258
+        self.assertFalse(p.check_input(self.now, self.now))
+        self.assertEqual((p.phase,p.rejoin_epoch), ('stopping',7))
+        self.assertIn('较早期限',p.reason)
+        self.assertIn('258 ms',p.reason)
+
+    def test_hard_gap_does_not_grant_same_session_rejoin(self):
+        p = self.drive
+        self.now += .5
+        self.assertFalse(p.check_input(self.now, self.now))
+        self.assertEqual((p.phase,p.rejoin_epoch), ('stopping',None))
+        self.assertIn('达到上限',p.reason)

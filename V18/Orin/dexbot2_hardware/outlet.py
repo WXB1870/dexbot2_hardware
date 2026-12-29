@@ -297,7 +297,6 @@ def operator_reason(reason):
         'VR_HEADSET_UNAVAILABLE': '头显朝向数据不可用或已过期',
         'VR_STOP': '收到停止指令',
         'DEXBOT2_HOME_BLOCKED': '回位路径受阻，已取消回位，请松开回位键',
-        'DEXBOT2_TELEOP_QP_UNAVAILABLE': '运动求解持续失败，已停止',
         'DEXBOT2_TELEOP_CONTROL_CHANGED': '暂停期间控制权发生变化',
         'DEXBOT2_TELEOP_QP_NONFINITE': '运动求解结果无效',
         'VR_INPUT_UNORDERED': '手柄采样时间倒退',
@@ -308,8 +307,6 @@ def operator_reason(reason):
         'DEXBOT2_RT_OBSERVATION_STALE': '收到迟到或时间异常的 S600 反馈',
         'VR_STALE_OR_INVALID_FRAME': '手柄数据无效或积压过久',
         'DEXBOT2_TELEOP_INPUT_OR_FEEDBACK_STALE': '手柄输入或关节反馈缺失或过期',
-        'DEXBOT2_RT_DRIVE_TRACKING_ERROR': '手臂实测角度与实时参考偏差超限',
-        'DEXBOT2_BODY_RT_TO_MEASURED': '身体实测角度与实时参考偏差超限',
         'DEXBOT2_SELF_COLLISION': '碰撞模型重叠，当前姿态未通过脱离条件',
         'DEXBOT2_COLLISION_CHECK_TIMEOUT': '碰撞检查未及时完成',
         'DEXBOT2_TELEOP_COLLISION_BLOCKED': '候选运动路径未通过碰撞检查',
@@ -483,24 +480,18 @@ class Dexbot2Node(Node):
         try:
             was_blocked = (source is self.teleop and hasattr(source, 'guard') and
                            source.status.get('geometry_scale') == 0.)
-            probing = getattr(source, 'qp_until', None) is not None
             pending = getattr(source, 'resume_sample', None) is not None
             previous_pause = getattr(source, 'input_pause', None)
             source.tick(self.execution, feedback, now, monotonic_now)
             pause = getattr(source, 'input_pause', None)
             waiting = getattr(source, 'resume_sample', None) is not None
-            testing = getattr(source, 'qp_until', None) is not None
             if pause and pause.startswith('DEXBOT2_HOME_BLOCKED') and not previous_pause:
                 self.get_logger().warn('【暂停】' + operator_reason(pause) + '。松开握把，摇杆回中。')
             elif pause and not waiting and (pending or pause != previous_pause):
                 self.get_logger().warn('【暂停】' + operator_reason(pause) + '。松开握把和扳机，摇杆回中。')
-            elif testing and not probing:
-                self.get_logger().warn('【暂停】' + operator_reason(pause) + '。正在重新求解。')
-            elif probing and not testing and not pause and source.session.active_mask:
-                self.get_logger().info('【恢复】求解正常，已重新对齐手柄。')
-            elif waiting and not pending and not testing:
+            elif waiting and not pending:
                 self.get_logger().info('【暂停】' + operator_reason(pause) + '。等待有效输入。')
-            elif previous_pause and not pause and not testing:
+            elif previous_pause and not pause:
                 # Dispatch the first recovered sample on this tick even
                 # while the arm worker is recapturing its reference.
                 self._defer_unchanged = False
@@ -837,48 +828,25 @@ class Dexbot2Real(Dexbot2Node):
         now_ns = self.get_clock().now().nanoseconds
         sample = self.observer.latest(mono)
         receipt = receipt_state(sample, self.real_session.identity, now_ns, self.rt_ack_timeout)
-        # Only age loss in an otherwise active, healthy stream is recoverable.
-        # Session faults and source/feedback expiry still end this authority.
-        if (receipt == 'expired' and state in ('active','arm_pause') and base
-                and sample.positions is not None and sample.status.arm_mode == self.real_session.CSP
-                and sample.csp_mask == self.real_session.ALL_CSP
-                and sample.drive_csp_kp == self.real_session.drive_gains):
-            if self.last_receipt_state != receipt:
-                self.last_control_exit = self._control_record('ack_expired', now_ns)
-                self.last_receipt_state = receipt
-                base.receipt_timeout(sample, self.control_epoch)
-                if hands:
-                    hands.cancel()
-            base.check_recovery(self.control_epoch, sample, False, False, None)
-            return
-        if receipt not in ('ok','late'):
-            self._end_controls('ack_' + receipt)
+        # The upper-body ACK is diagnostic for manual CAN and hand input.
+        # Fresh feedback and an active, writable RT session remain mandatory.
+        if receipt == 'invalid':
+            self._end_controls('rt_session_invalid')
             return
         if receipt != self.last_receipt_state:
             self._control_record('ack_' + receipt, now_ns)
             self.last_receipt_state = receipt
             self._last_exit_key = None
-        accepted = receipt == 'ok'
-        if base and base.recovery is not None:
-            neutral = bool(cmd and cmd[1] is not None and not any(cmd[1])
-                           and state == 'active' and all(not f.buttons and self.teleop.body.centered(f)
-                                                        for f in events.pair))
-            base.check_recovery(self.control_epoch, sample, accepted and state == 'active',
-                                neutral, cmd[0] if cmd else None)
-        # An accepted arm hold or slide is still an active operator session.
         if state=='park':
             if hands is not None:
                 hands.cancel()
             if base:
-                # A late RT acknowledgement can brake but cannot renew even
-                # a zero-speed wait. A valid RT-only update carries no cmd.
-                parked, bound = (cmd, until) if accepted else (None, 0.)
-                base.park(parked, bound)
+                base.park(cmd, until)
             return
         # Only the shared stop, input loss and ownership checks above end
         # the session. A local arm solve can pause while the stick stays live.
         if base:
-            if state not in ('active','arm_pause') or (not accepted and base.owner != self.control_epoch):
+            if state not in ('active','arm_pause'):
                 base.pause_input()
             elif cmd is None:
                 if events.pair:
@@ -894,7 +862,7 @@ class Dexbot2Real(Dexbot2Node):
         if hands is None:
             return
         defer = getattr(self, '_defer_unchanged', False)
-        if not accepted or state not in ('active','arm_pause'):
+        if state not in ('active','arm_pause'):
             if state == 'regrip':
                 hands.pause()
             else:
@@ -906,14 +874,13 @@ class Dexbot2Real(Dexbot2Node):
         left, right = events.pair
         # Keep the existing right-stick/body selector semantics. Driving with
         # the left stick never suppresses a new grasp or a release.
-        freeze = not accepted
+        freeze = False
         if (hand_cmd is None and any(hands.issued)
                 and all(type(f.trigger) in (float,int) and 0 <= f.trigger <= 1 for f in (left,right))):
             if not right.buttons and len(right.stick)==2 and all(abs(x)<=1 for x in right.stick):
                 hand_cmd = (left.trigger, right.trigger)
                 freeze = True
-        sample = self.observer.sample
-        if sample is not None and sample.measured is not None:
+        if sample.measured is not None:
             hands.observe(hand_cmd, mono, until, sample.measured, freeze)
             # No input means no extra dispatch. Ordinary samples continue
             # to share the next plan/timer tick, as before.

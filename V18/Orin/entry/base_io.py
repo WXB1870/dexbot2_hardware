@@ -24,14 +24,6 @@ def within_rest_limits(profile, velocity):
 
 class V18Driver(TracerBaseDriver):
     """Manual velocity control only. Navigation still uses the stock pose driver."""
-    rest_state = None
-
-    def observe_brake(self, after):
-        # One physical stop may span manual control and an input pause.
-        self.brake_stamp = after
-        self.rest_state = 'braking'
-        self.quiet_since = None
-        return after
 
     def receive_can(self, identifier, data, stamp):
         # Drain queued motion samples before deciding whether motion is missing.
@@ -40,22 +32,7 @@ class V18Driver(TracerBaseDriver):
                 and self.now()-stamp > self.config.feedback_timeout
                 and (self.motion is None or stamp >= self.motion[0])):
             return
-        previous = self.motion
         super().receive_can(identifier, data, stamp)
-        # Time the contiguous run of in-band *CAN samples*, including those
-        # drained in a single poll. Re-reading a sample never adds evidence.
-        if (self.motion is previous or self.rest_state is None
-                or stamp <= self.brake_stamp):
-            return
-        if not within_rest_limits(self.profile, self.motion[2]):
-            self.rest_state='braking'
-            self.quiet_since = None
-        elif (self.quiet_since is None or previous is None
-              or stamp-previous[0] > self.config.feedback_timeout):
-            self.rest_state = "braking"
-            self.quiet_since = stamp
-        elif stamp-self.quiet_since >= self.config.feedback_timeout:
-            self.rest_state='still'
 
     def receive_odometry(self, stamp, x, y, yaw, velocity):
         # Keep a diagnostic snapshot only. No callback may trip or renew CAN.
@@ -118,7 +95,7 @@ class Drive:
         self.phase = 'waiting'
         self.ack = -1.
         self.epoch = self.rejoin_epoch = None
-        self.receipt_stop = None
+        self.need_center = False
         self.last = self.received = self.previous = -math.inf
         self.idle_until = self.wait_since = -math.inf
         self.rest_after = self.stop_at = None
@@ -131,13 +108,11 @@ class Drive:
         self.reason = ''
 
     def halt(self, reason='', *, short_gap=False):
-        self.receipt_stop = None
         if reason:
             self.reason = reason
         self.rejoin_epoch = self.epoch if short_gap else None
         self.epoch = None
         self.brake_at=None
-        self.d.rest_state=None
         self.drive_input = False
         self.idle_until = self.wait_since = -math.inf
         self.target = self.speed = ZERO
@@ -161,11 +136,20 @@ class Drive:
                 and (not self.drive_input or mono < self.idle_until)
                 and self.phase not in ('input_wait','drive_wait')):
             return True
-        if (not self.d.armed or age>=GAP_LIMIT or mono>=self.idle_until or
-                self.phase not in ('armed','input_wait','drive_wait')):
-            self.halt(f'输入有效期结束 {age*1000:.0f} ms',
+        if not self.d.armed or self.phase not in ('armed','input_wait','drive_wait'):
+            reason = '底盘状态不允许等待'
+        elif age >= GAP_LIMIT:
+            reason = '驾驶输入中断达到上限'
+        elif mono >= self.idle_until:
+            reason = '本次手柄输入与上身反馈的较早期限已到'
+        else:
+            reason = None
+        if reason:
+            self.halt(f'{reason}（输入间隔 {age*1000:.0f} ms，状态 {self.phase}）',
                       short_gap=age<GAP_LIMIT and (self.d.armed or self.d.arming))
             return False
+        if not pause and age >= self.cfg.command_timeout:
+            self.need_center=True
         if self.phase=='armed':
             moving=any(self.target) or any(self.speed)
             if moving or (self.rest_after is None and not self.still(-math.inf)):
@@ -177,11 +161,10 @@ class Drive:
         return True
 
     def check_rest(self, now):
-        # Revoke a completed standstill on movement, never renew an
-        # unfinished brake deadline. Keep ownership while braking.
+        # A drift while stopped must never queue a new direction.
         if (self.phase in ('armed','input_wait','drive_wait')
                 and self.rest_after is None and not any(self.target) and not any(self.speed)
-                and (not self.still(-math.inf) or self.d.rest_state=='braking')):
+                and not self.still(-math.inf)):
             self.brake(now,'recheck')
 
     def brake(self, now, reason):
@@ -190,8 +173,7 @@ class Drive:
         self.speed=self.target=ZERO
         self.d.request_stop()
         # Feedback acquired before transmission cannot acknowledge this stop.
-        self.rest_after=self.d.observe_brake(max(now,self.d.now()))
-        self.rest_deadline=self.clock()+self.d.profile.stop_timeout
+        self.rest_after=max(now,self.d.now())
 
     def observe_feedback(self, stamp, until, now, mono):
         # The receiver can be ahead of the last command accepted by CAN.
@@ -202,18 +184,8 @@ class Drive:
             self.idle_until=min(self.received+GAP_LIMIT,until)
 
     def packet(self, op, epoch, stamp, x, w, token=None, idle_until=0.):
-        if token is not None and op in ('arm','stop','receipt_stop'):
+        if token is not None and op in ('arm','stop'):
             self.ack = token
-        if op=='receipt_stop':
-            # A stop always wins. Only a healthy driver actually relinquishing
-            # this epoch can return a one-shot receipt for the request.
-            eligible = (epoch is not None and self.epoch == epoch and not self.closing
-                        and self.phase=='armed' and self.d.armed and not self.d.fault
-                        and self.clock() < self.idle_until and not x and not w)
-            self.halt('上身回执超时')
-            if eligible and self.phase=='stopping':
-                self.receipt_stop = token
-            return
         if op in ('stop','close'):
             self.closing |= op=='close'
             self.halt()
@@ -258,7 +230,6 @@ class Drive:
             if self.phase!='ready' or epoch is None or x or w:
                 return
             self.rejoin_epoch=None
-            self.receipt_stop=None
             try:
                 self.d.arm()
             except (RuntimeError,ValueError,OSError) as exc:
@@ -266,6 +237,7 @@ class Drive:
                 print('底盘使能拒绝',exc,flush=True)
                 self.phase='waiting'
                 return
+            self.need_center=False
             self.epoch, self.last, self.received = epoch, stamp, self.clock()
             self.reason = ''
             self.drive_input=False
@@ -295,6 +267,12 @@ class Drive:
                 self.last,self.received=stamp,mono
                 self.idle_until=min(idle_until,mono+GAP_LIMIT)
                 return
+            # Only a fresh centered frame after confirmed rest clears a gap.
+            if self.need_center and (x or w):
+                self.last,self.received=stamp,mono
+                self.idle_until=min(idle_until,mono+GAP_LIMIT)
+                return
+            self.need_center=False
             self.phase='armed'
         self.last, self.received = stamp, mono
         self.idle_until=min(idle_until,mono+GAP_LIMIT) if live else -math.inf
@@ -328,7 +306,6 @@ class Drive:
             if self.brake_at is not None:
                 self.brake_record['next_target_ms']=round((mono-self.brake_at)*1000,2)
                 self.brake_at=None
-                self.d.rest_state=None
             cap = self.d.profile.base_speed
             self.target = (math.copysign(.02+(cap('linear')-.02)*abs(x),x) if x else 0.,
                            w*cap('angular'))
@@ -362,6 +339,7 @@ class Drive:
                         if self.rest_after is None:
                             self.brake(now,'motion_gap')
                         if self.drive_input:
+                            self.need_center=True
                             self.phase='drive_wait'
                             self.wait_since=now
                     self.speed = self.target = ZERO
@@ -396,13 +374,12 @@ class Drive:
             except RuntimeError as exc:
                 self.phase,self.reason='waiting',str(exc)
         elif self.phase in ('armed','drive_wait','input_wait'):
-            if self.rest_after is not None:
-                if mono>=self.rest_deadline or now-self.rest_after>=d.profile.stop_timeout:
-                    self.halt('停车未确认')
-                elif self.still(self.rest_after) and d.rest_state=='still':
-                    self.brake_record.setdefault('confirmed_ms',round((mono-self.brake_at)*1000,2))
-                    self.rest_after=None
-                    self.resume_after=now
+            # No dwell period or ordinary parking timeout. A fresh speed
+            # sample clears the brake. Never replay a command from the coast.
+            if self.rest_after is not None and self.still(self.rest_after):
+                self.brake_record.setdefault('confirmed_ms',round((mono-self.brake_at)*1000,2))
+                self.rest_after=None
+                self.resume_after=now
         elif self.phase in ('stopping','standby'):
             if mono>=self.stop_deadline or now>=self.stop_by:
                 d._trip('TRACER_STOP_UNCONFIRMED')
@@ -429,9 +406,8 @@ class Drive:
     def report(self):
         d=self.d
         return dict(at=self.clock(),ack=self.ack,phase=self.phase,epoch=self.epoch,fault=self.reason,
-                    receipt_stop=self.receipt_stop if self.phase=='ready' else None,
                     rejoin_epoch=self.rejoin_epoch if self.phase=='ready' else None,
-                    last_brake=self.brake_record.copy(),
+                    need_center=self.need_center,last_brake=self.brake_record.copy(),
                     still=bool(not d.fault and d.motion and not any(self.target) and not any(self.speed)
                                and self.rest_after is None and self.still(-math.inf)),
                     motion=d.motion and d.motion[2],motion_stamp=d.motion and d.motion[0],
