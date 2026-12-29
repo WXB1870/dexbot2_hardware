@@ -1,5 +1,6 @@
 #include "ipc_mapping.hpp"
 #include "feedback_lease.hpp"
+#include "command_receipts.hpp"
 #include "simulation_restart.hpp"
 #include "hand_stream.hpp"
 #include "right_arm_pdo.hpp"
@@ -10,6 +11,7 @@
 #include <soem_shm_control/msg/robot_command.hpp>
 #include <soem_shm_control/msg/right_arm_pdo.hpp>
 #include <soem_shm_control/msg/robot_feedback.hpp>
+#include <soem_shm_control/msg/control_feedback.hpp>
 #include <algorithm>
 #include <iomanip>
 #include <sstream>
@@ -32,6 +34,8 @@ class Bridge final : public rclcpp::Node {
     bool pause_latched_ = false, pause_pending_ = false;
     int64_t resume_stamp_ = 0;
     FeedbackLease feedback_lease_;
+    CommandReceipts receipts_;
+    rclcpp::Publisher<soem_shm_control::msg::ControlFeedback>::SharedPtr control_feedback_;
     // Only retain evidence for comparison, never a queue for execution.
     struct AcceptedPoint {
         int64_t stamp = 0;
@@ -178,6 +182,7 @@ class Bridge final : public rclcpp::Node {
             recent_ = {};
             cursor_ = 0;
         }
+        if (!cached_.enable || !same_source(gid)) receipts_.clear();
         source_ = gid;
         sequence_ = sequence(info);
         if (msg.header.frame_id.empty()) {
@@ -283,7 +288,11 @@ class Bridge final : public rclcpp::Node {
                 (double(now) - double(out.received_ns)) / 1e6, sub_->get_publisher_count());
         }
         last_write_enabled_ = out.enable != 0;
+        // The snapshot predates this write. It cannot acknowledge this new
+        // command, even if a restarted writer happens to reuse its number.
+        const auto accepted_stamp = coherent && alive ? receipts_.lookup(out, fb) : 0;
         map_.get()->command.write(out);
+        receipts_.written(out, last_stamp_);
         if (!coherent) return; // never publish cached angles with a fresh ROS stamp
         soem_shm_control::msg::RobotFeedback observation;
         auto& js = observation.joints;
@@ -336,6 +345,12 @@ class Bridge final : public rclcpp::Node {
                 }
             }
             feedback_->publish(observation);
+            if (control_feedback_->get_subscription_count()) {
+                soem_shm_control::msg::ControlFeedback frame;
+                frame.feedback = std::move(observation);
+                frame.accepted_stamp_ns = accepted_stamp;
+                control_feedback_->publish(frame);
+            }
         }
         if (!status_) return;
         std_msgs::msg::String report;
@@ -386,6 +401,8 @@ public:
         if (!feedback_topic.empty()) {
             feedback_ = create_publisher<soem_shm_control::msg::RobotFeedback>(
                 feedback_topic, rclcpp::SensorDataQoS().keep_last(1));
+            control_feedback_ = create_publisher<soem_shm_control::msg::ControlFeedback>(
+                feedback_topic + "/confirmed", rclcpp::SensorDataQoS().keep_last(1));
         }
         if (declare_parameter<bool>("legacy_feedback", feedback_topic.empty())) {
             states_ = create_publisher<sensor_msgs::msg::JointState>(state_topic, rclcpp::SensorDataQoS());

@@ -8,7 +8,7 @@ find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
-rosidl_generate_interfaces(${PROJECT_NAME} "msg/RobotCommand.msg" "msg/RightArmPdo.msg" "msg/RobotFeedback.msg"
+rosidl_generate_interfaces(${PROJECT_NAME} "msg/RobotCommand.msg" "msg/RightArmPdo.msg" "msg/RobotFeedback.msg" "msg/ControlFeedback.msg"
   DEPENDENCIES std_msgs sensor_msgs)
 # A remote GUI host (e.g. an AGX Orin) only needs the message package and the
 # Python GUI; skip every C++ node and offline test there.

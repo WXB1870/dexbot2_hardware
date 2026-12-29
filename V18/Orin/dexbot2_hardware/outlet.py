@@ -30,7 +30,7 @@ from bindu_runtime.execution_protocol import decode_motion, encode_motion, execu
 from bindu_runtime.plugins import load_provider
 from bindu_runtime.robot_setup import RobotSetup
 
-from .device import Dexbot2Device, Dexbot2RealSession, Dexbot2RtObserver
+from .device import Dexbot2Device, Dexbot2RealSession, Dexbot2RtObserver, receipt_state
 
 
 class Dexbot2Executor(StreamingExecutor):
@@ -657,7 +657,12 @@ class Dexbot2Real(Dexbot2Node):
         self.observer = Dexbot2RtObserver(
             self.device, clock_budget=self.robot.profile.control_period if self.local_sources == ('teleop',) else 0.)
         self.feedback_topic = '/robot/feedback'
-        self.create_subscription(RobotFeedback, self.feedback_topic, self._observe_feedback,
+        feedback_type = RobotFeedback
+        if self.enabled and self.local_sources == ('teleop',):
+            from soem_shm_control.msg import ControlFeedback
+            self.feedback_topic += '/confirmed'
+            feedback_type = ControlFeedback
+        self.create_subscription(feedback_type, self.feedback_topic, self._observe_feedback,
                                  QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
         hand_release = self.declare_parameter('right_hand_release_rad', [], descriptor=ParameterDescriptor(
             read_only=True, dynamic_typing=True)).value
@@ -713,6 +718,8 @@ class Dexbot2Real(Dexbot2Node):
                 self.teleop.wakeup = self._plan_guard.trigger
         self.teleop_base = None
         self.control_epoch = None
+        self.last_receipt_state = None
+        self.last_control_exit = None
         if self.enabled and self.local_sources == ('teleop',) and self.teleop and self.teleop.events:
             if mobile or hand_release:
                 raise ValueError('V18_TELEOP_OWNER_CONFLICT')
@@ -773,7 +780,27 @@ class Dexbot2Real(Dexbot2Node):
                 else:
                     self.get_logger().warning(f'【手部】{"左右"[i]}手动作中断，请检查手指。')
 
-    def _end_controls(self):
+    def _control_record(self, reason, now_ns):
+        sample = self.observer.sample
+        events = self.teleop.events
+        mono = time.monotonic()
+        record = dict(reason=reason, epoch=self.control_epoch, wall_at_ns=now_ns,
+                      identity=sample.identity if sample else None,
+                      rt_ns=sample.rt_ns if sample else None,
+                      accepted=sample.status.accepted if sample else None,
+                      upstream=sample.status.upstream_sample if sample else None,
+                      accepted_ns=sample.accepted_stamp_ns if sample else None,
+                      ack_age_ms=(now_ns-sample.accepted_stamp_ns)/1e6 if sample and sample.accepted_stamp_ns else None,
+                      feedback_age_ms=(now_ns-sample.source_stamp_ns)/1e6 if sample else None,
+                      input_left_ms=round((events.input_until-mono)*1000, 2) if math.isfinite(events.input_until) else None,
+                      base_phase=self.teleop_base.state.get('phase') if self.teleop_base else None)
+        mark('control_transition', **record)
+        return record
+
+    def _end_controls(self, reason='session_end'):
+        if self.control_epoch is not None:
+            self.last_control_exit = self._control_record(reason, self.get_clock().now().nanoseconds)
+            self.last_receipt_state = None
         if self.real_session.grippers:
             self.real_session.grippers.cancel()
         if self.teleop_base:
@@ -790,19 +817,24 @@ class Dexbot2Real(Dexbot2Node):
             self._end_controls()
             return
         if self.control_epoch != self.engine.epoch:
-            self._end_controls()
+            self._end_controls('epoch_changed')
             self.control_epoch = self.engine.epoch
         state, cmd = self.teleop.take_controls()
         events = self.teleop.events
         until = min(events.input_until, events.feedback_until)
         if state=='stop' or mono>=until:
-            self._end_controls()
+            self._end_controls('operator_stop' if state=='stop' else
+                               'input_expired' if mono>=events.input_until else 'feedback_expired')
             return
-        try:
-            accepted=self._require_rt_ack(self.observer.sample, self._now(), True)
-        except ValueError:
-            self._end_controls()
+        now_ns = self.get_clock().now().nanoseconds
+        receipt = receipt_state(self.observer.sample, self.real_session.identity, now_ns, self.rt_ack_timeout)
+        if receipt not in ('ok','late'):
+            self._end_controls('ack_' + receipt)
             return
+        if receipt != self.last_receipt_state:
+            self._control_record('ack_' + receipt, now_ns)
+            self.last_receipt_state = receipt
+        accepted = receipt == 'ok'
         # An accepted arm hold or slide is still an active operator session.
         if state=='park':
             if hands is not None:
@@ -916,8 +948,12 @@ class Dexbot2Real(Dexbot2Node):
                 self.reason = str(exc)
 
     def _observe_feedback(self, msg):
+        exact = getattr(msg, 'accepted_stamp_ns', None)
+        if exact is not None:
+            msg = msg.feedback
         try:
-            if self.observer.observe(msg, self.get_clock().now().nanoseconds, time.monotonic()) is False:
+            if self.observer.observe(msg, self.get_clock().now().nanoseconds, time.monotonic(),
+                                     accepted_ns=exact) is False:
                 return
         except (KeyError, ValueError) as exc:
             self.observer.sample = None
@@ -1351,18 +1387,10 @@ class Dexbot2Real(Dexbot2Node):
         self.pending_base = self._publish_target(target), motion, deadline
         return False  # The combined write completes in the matching RT callback.
 
-    def _require_rt_ack(self, sample, now, permit_pause=False):
-        if (sample is not None and sample.identity == self.real_session.identity and
-                sample.status.state == self.real_session.ACTIVE and sample.status.write_enable
-                and not getattr(sample.status, 'error', 0) and sample.accepted_stamp_ns):
-            age = now - sample.accepted_stamp_ns * 1e-9
-            if -1e-6 <= age <= self.rt_ack_timeout:
-                return True
-            # The RT stream retains its own deadline. In the manual path
-            # A short receipt lag cannot establish authority or deepen a grasp.
-            if permit_pause and self.rt_ack_timeout < age < .2:
-                return False
-        raise ValueError('DEXBOT2_RT_ACCEPTANCE_LOST')
+    def _require_rt_ack(self, sample, now):
+        if receipt_state(sample, self.real_session.identity, round(now * 1e9), self.rt_ack_timeout) != 'ok':
+            raise ValueError('DEXBOT2_RT_ACCEPTANCE_LOST')
+        return True
 
     def _watch_base_ack(self, sample, now):
         if self.pending_base is None and not self.base_ack_stamp_ns:
@@ -1638,6 +1666,8 @@ class Dexbot2Real(Dexbot2Node):
                                      busy=c.busy, blocked=c.blocked, ready=c.ready and time.monotonic()-c.status_at<c.timeout,
                                      right_enabled=bool(c.poses[1]))
             report['control_epoch'] = self.control_epoch
+            report['last_control_exit'] = self.last_control_exit
+            report['receipt_state'] = self.last_receipt_state
             if self.teleop_base:
                 report['chassis'] = self.teleop_base.state
             report['tracer_link'] = bool(self.teleop_base and self.teleop_base.linked)

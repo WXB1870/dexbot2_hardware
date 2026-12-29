@@ -181,6 +181,20 @@ class Dexbot2RtFeedback:
         return 0 < stamp_ns <= self.accepted_stamp_ns
 
 
+def receipt_state(sample, identity, now_ns, timeout):
+    if (sample is None or sample.identity != identity or sample.status.state != Dexbot2RealSession.ACTIVE
+            or not sample.status.write_enable or getattr(sample.status, 'error', 0)):
+        return 'invalid'
+    if not sample.accepted_stamp_ns:
+        return 'unconfirmed'
+    age_ns = now_ns - sample.accepted_stamp_ns
+    if age_ns < -1000:
+        return 'future'
+    if age_ns >= 200_000_000:
+        return 'expired'
+    return 'ok' if age_ns <= round(timeout * 1e9) else 'late'
+
+
 class Dexbot2RtObserver:
     """Consume the bridge's timestamped, single-slot RT observation."""
 
@@ -196,7 +210,7 @@ class Dexbot2RtObserver:
             for name, (channel, scale, offset) in device.mapping.transforms.items()
         }
 
-    def observe(self, msg, wall_ns, mono):
+    def observe(self, msg, wall_ns, mono, *, accepted_ns=None):
         if not msg.alive:
             self.sample = None
             return
@@ -246,7 +260,18 @@ class Dexbot2RtObserver:
 
         accepted_stamp = 0
         if status.write_enable and status.accepted:
-            if status.accepted == status.upstream_sample:
+            if accepted_ns is not None:
+                # An explicit zero is unknown. Never substitute a different
+                # sample's time or advance the receipt on repeated feedback.
+                if (status.accepted <= status.upstream_sample and
+                        0 < accepted_ns <= msg.upstream_stamp_ns and
+                        (status.accepted == status.upstream_sample) == (accepted_ns == msg.upstream_stamp_ns)
+                        and (previous is None or not previous.status.write_enable or
+                             status.accepted > previous.status.accepted and accepted_ns > previous.accepted_stamp_ns or
+                             status.accepted == previous.status.accepted and
+                             previous.accepted_stamp_ns in (0, accepted_ns))):
+                    accepted_stamp = accepted_ns
+            elif status.accepted == status.upstream_sample:
                 accepted_stamp = msg.upstream_stamp_ns
             elif previous is not None and previous.status.write_enable and status.accepted >= previous.status.accepted:
                 # The current bridge write can be newer than the frame RT accepted.

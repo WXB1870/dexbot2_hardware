@@ -31,12 +31,12 @@ fi
 
 params="$release/observe.yaml"
 if [[ "$mode" == --control ]]; then
-    if ! feedback=$(timeout 6 ros2 topic info /robot/feedback --no-daemon --spin-time 3 2>&1); then
+    if ! feedback=$(timeout 6 ros2 topic info /robot/feedback/confirmed --no-daemon --spin-time 3 2>&1); then
         printf '启动失败 · Orin 未发现 S600 反馈。请核对有线网络和 ABI5 桥。\n%s\n' "$feedback" >&2
         exit 1
     fi
-    if ! grep -Fxq 'Type: soem_shm_control/msg/RobotFeedback' <<<"$feedback"; then
-        printf '启动失败 · /robot/feedback 类型不匹配，需要 ABI5 RobotFeedback。\n%s\n' "$feedback" >&2
+    if ! grep -Fxq 'Type: soem_shm_control/msg/ControlFeedback' <<<"$feedback"; then
+        printf '启动失败 · 需要配套的 ControlFeedback 回执。\n%s\n' "$feedback" >&2
         exit 1
     fi
     if ! grep -Fxq 'Publisher count: 1' <<<"$feedback"; then
